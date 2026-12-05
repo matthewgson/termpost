@@ -39,6 +39,10 @@ pub struct Config {
     /// Seconds a sent message waits (and can be undone) before it goes to
     /// Mail.app. Unset = follow Mail's "Undo send delay" setting.
     pub send_delay: Option<u64>,
+    /// "native" (default): paste into Mail's real compose window so the message
+    /// looks hand-written. "script": never bring Mail forward (text arrives
+    /// inside a cite blockquote because of a Mail.app bug).
+    pub send_method: String,
 }
 
 impl Default for Config {
@@ -74,6 +78,7 @@ impl Default for Config {
             signatures: HashMap::new(),
             default_from: None,
             send_delay: None,
+            send_method: "native".into(),
         }
     }
 }
@@ -99,6 +104,10 @@ impl Config {
             .clone()
             .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.is_empty()))
             .unwrap_or_else(|| "nvim".into())
+    }
+
+    pub fn native_send(&self) -> bool {
+        !self.send_method.eq_ignore_ascii_case("script")
     }
 
     pub fn week_starts_monday(&self) -> bool {

@@ -43,7 +43,18 @@ fold_quotes = true
 # Mailboxes hidden from the sidebar (by name).
 hidden_mailboxes = ["Conversation History", "Journal", "Tasks", "Notes", "Outbox", "Scheduled", "SendLater", "Sync Issues", "[Gmail]Trash"]
 
-# Plain-text signatures by sending address.
+# How messages are handed to Mail.app:
+#   "native" (default) - termpost opens Mail's own compose window, pastes your
+#       text, checks it, and sends. Mail comes to the front for about half a
+#       second. Replies keep Mail's own quote, threading and signature, and
+#       recipients see an ordinary message.
+#   "script" - never brings Mail forward, but because of a Mail.app bug
+#       (FB11734014) recipients see your text inside a quote bar.
+# send_method = "native"
+
+# Plain-text signatures by sending address. Mail.app adds the signature you
+# chose in Mail's settings when sending natively, so set these only for
+# addresses that have no Mail signature.
 [signatures]
 # "you@example.edu" = """
 # Your Name

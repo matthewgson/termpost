@@ -23,6 +23,9 @@ pub struct Parsed {
     pub to: Vec<(String, String)>,
     pub cc: Vec<(String, String)>,
     pub reply_to: Vec<(String, String)>,
+    pub bcc: Vec<(String, String)>,
+    /// Message-ID this one answers (drafts of replies carry it).
+    pub in_reply_to: String,
     pub subject: String,
     pub date: i64,
     pub message_id: String,
@@ -110,6 +113,8 @@ pub fn parse_bytes(raw: &[u8]) -> Option<Parsed> {
         to: addrs(msg.to()),
         cc: addrs(msg.cc()),
         reply_to: addrs(msg.reply_to()),
+        bcc: addrs(msg.bcc()),
+        in_reply_to: msg.in_reply_to().and_then(|l| l.first().map(str::to_string)).unwrap_or_default(),
         subject: msg.subject().unwrap_or("").to_string(),
         date: msg.date().map(|d| d.to_timestamp()).unwrap_or(0),
         message_id: msg.message_id().unwrap_or("").to_string(),
@@ -207,10 +212,14 @@ pub struct BodyLine {
 
 /// Plain-text body: text/plain if present, otherwise HTML rendered to text.
 pub fn body_text(p: &Parsed, width: usize) -> String {
-    if let Some(t) = &p.text {
+    // Text that scripts put into Mail (termpost's own fallback sends, other
+    // automation) is wrapped in a "cite" blockquote, so Mail's text/plain part
+    // quotes every line. Render the HTML without that wrapper instead.
+    let unwrapped = p.html.as_deref().and_then(unwrap_script_quote);
+    if let (Some(t), None) = (&p.text, &unwrapped) {
         return t.clone();
     }
-    if let Some(h) = &p.html {
+    if let Some(h) = unwrapped.as_ref().or(p.html.as_ref()) {
         let w = width.clamp(20, 200);
         return html2text::config::plain()
             .link_footnotes(true)
@@ -221,9 +230,102 @@ pub fn body_text(p: &Parsed, width: usize) -> String {
     String::new()
 }
 
-fn is_quote_header(l: &str) -> bool {
+/// Remove the `Apple-Mail-URLShareWrapperClass` blockquote Mail.app puts
+/// around scripted message text. None when the HTML has no such wrapper.
+pub fn unwrap_script_quote(h: &str) -> Option<String> {
+    let w = h.find("Apple-Mail-URLShareWrapperClass")?;
+    let open = h[w..].find("<blockquote")? + w;
+    let open_end = h[open..].find('>')? + open + 1;
+    let (mut depth, mut pos) = (1usize, open_end);
+    while depth > 0 {
+        let next_open = h[pos..].find("<blockquote").map(|i| i + pos);
+        let next_close = h[pos..].find("</blockquote>").map(|i| i + pos)?;
+        match next_open {
+            Some(o) if o < next_close => {
+                depth += 1;
+                pos = o + 11;
+            }
+            _ => {
+                depth -= 1;
+                pos = next_close + 13;
+            }
+        }
+    }
+    let close = pos - 13;
+    // Scripted text arrives as one zero-margin <p> per line; keep it compact.
+    let inner = h[open_end..close].replace("<p style=\"margin: 0.0px 0.0px 0.0px 0.0px\">", "<div>").replace("</p>", "</div>");
+    Some(format!("{}{}{}", &h[..open], inner, &h[pos..]))
+}
+
+/// Unwrapped, undecorated text for editing (resuming a Mail.app draft).
+pub fn editable_text(p: &Parsed) -> String {
+    let unwrapped = p.html.as_deref().and_then(unwrap_script_quote);
+    if let (Some(t), None) = (&p.text, &unwrapped) {
+        return t.replace("\r\n", "\n");
+    }
+    match unwrapped.as_ref().or(p.html.as_ref()) {
+        Some(h) => {
+            let h = flatten_links(h);
+            html2text::config::plain_no_decorate()
+                .link_footnotes(false)
+                .no_link_wrapping()
+                .string_from_read(h.as_bytes(), 10_000)
+                .unwrap_or_else(|_| h.clone())
+        }
+        None => String::new(),
+    }
+}
+
+/// `<a href="mailto:x@y">x@y</a>` → `x@y`; `<a href="U">text</a>` → `text <U>`,
+/// so links survive as plain text you can edit (Mail re-links them on send).
+fn flatten_links(h: &str) -> String {
+    let lower = h.to_ascii_lowercase();
+    let mut out = String::with_capacity(h.len());
+    let mut pos = 0;
+    while let Some(i) = lower[pos..].find("<a ").map(|i| i + pos) {
+        let Some(gt) = lower[i..].find('>').map(|x| x + i) else { break };
+        let Some(close) = lower[gt..].find("</a>").map(|x| x + gt) else { break };
+        let tag = &h[i..gt];
+        let href = tag
+            .find("href=")
+            .map(|k| {
+                let rest = &tag[k + 5..];
+                let q = rest.chars().next().unwrap_or('"');
+                if q == '"' || q == '\'' { rest[1..].split(q).next().unwrap_or("") } else { rest.split([' ', '>']).next().unwrap_or("") }
+            })
+            .unwrap_or("")
+            .replace("&amp;", "&");
+        let inner = &h[gt + 1..close];
+        let inner_text: String = {
+            let mut t = String::new();
+            let mut in_tag = false;
+            for c in inner.chars() {
+                match c {
+                    '<' => in_tag = true,
+                    '>' => in_tag = false,
+                    c if !in_tag => t.push(c),
+                    _ => {}
+                }
+            }
+            t.trim().to_string()
+        };
+        let target = href.trim_start_matches("mailto:");
+        out.push_str(&h[pos..i]);
+        out.push_str(inner);
+        if !href.is_empty() && !target.eq_ignore_ascii_case(&inner_text) && !inner_text.contains(target) {
+            out.push_str(&format!(" &lt;{target}&gt;"));
+        }
+        pos = close + 4;
+    }
+    out.push_str(&h[pos..]);
+    out
+}
+
+pub fn is_quote_header(l: &str) -> bool {
     let t = l.trim();
     (t.starts_with("On ") && t.ends_with("wrote:"))
+        || t.starts_with("Begin forwarded message:")
+        || t.starts_with("---------- Forwarded message")
         || t.starts_with("-----Original Message-----")
         || t.starts_with("________________________________")
         || (t.starts_with("From: ") && t.contains('@'))

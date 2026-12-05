@@ -357,6 +357,52 @@ pub fn message_id_header(c: &Connection, id: i64) -> Option<String> {
     .flatten()
 }
 
+/// The message with this Message-ID header (e.g. what a draft replies to).
+pub fn find_by_message_id(c: &Connection, header: &str) -> Option<MsgRow> {
+    let h = header.trim();
+    let h = if h.starts_with('<') { h.to_string() } else { format!("<{h}>") };
+    let id: i64 = c
+        .query_row(
+            "SELECT m.ROWID FROM messages m JOIN message_global_data g ON g.ROWID = m.global_message_id
+             WHERE g.message_id_header = ? AND m.deleted = 0 ORDER BY m.ROWID LIMIT 1",
+            [h],
+            |r| r.get(0),
+        )
+        .ok()?;
+    load_row(c, id).ok()
+}
+
+/// For a "Re: X" draft without In-Reply-To: the newest message titled X
+/// sent by one of `from` (the draft's recipients), outside Drafts.
+pub fn find_reply_target(c: &Connection, subject: &str, from: &[String], drafts: &[i64]) -> Option<MsgRow> {
+    let mut subj = subject.trim();
+    loop {
+        let l = subj.to_ascii_lowercase();
+        match ["re:", "aw:", "sv:"].iter().find(|p| l.starts_with(*p)) {
+            Some(p) => subj = subj[p.len()..].trim_start(),
+            None => break,
+        }
+    }
+    if subj.is_empty() || from.is_empty() {
+        return None;
+    }
+    let sql = format!(
+        "SELECT m.ROWID FROM messages m JOIN subjects s ON s.ROWID = m.subject JOIN addresses a ON a.ROWID = m.sender
+         WHERE s.subject = ? AND m.deleted = 0 AND lower(a.address) IN ({}) AND m.mailbox NOT IN ({})
+         ORDER BY m.date_received DESC LIMIT 1",
+        qmarks(from.len()),
+        qmarks(drafts.len().max(1))
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![subj.to_string().into()];
+    vals.extend(from.iter().map(|f| rusqlite::types::Value::from(f.to_lowercase())));
+    vals.extend(drafts.iter().map(|d| rusqlite::types::Value::from(*d)));
+    if drafts.is_empty() {
+        vals.push((-1i64).into());
+    }
+    let id: i64 = c.query_row(&sql, params_from_iter(vals.iter()), |r| r.get(0)).ok()?;
+    load_row(c, id).ok()
+}
+
 /// Addresses for To:/Cc: completion, most frequently used first.
 pub fn address_book(c: &Connection) -> Vec<(String, String)> {
     let Ok(mut st) = c.prepare(

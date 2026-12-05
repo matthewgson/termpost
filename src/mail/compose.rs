@@ -22,6 +22,19 @@ pub struct DraftMeta {
     pub ref_id: Option<i64>,
     pub ref_account: Option<String>,
     pub ref_mailbox: Option<String>,
+    /// First line of the quote termpost added ("On …, X wrote:"). Everything
+    /// from there on is for reference: Mail.app adds its own quote when sending.
+    #[serde(default)]
+    pub quote_start: Option<String>,
+    /// The Mail.app draft this was resumed from (deleted after sending).
+    #[serde(default)]
+    pub mail_draft: Option<MsgRef>,
+}
+
+impl DraftMeta {
+    pub fn new(kind: &str) -> DraftMeta {
+        DraftMeta { kind: kind.into(), ref_id: None, ref_account: None, ref_mailbox: None, quote_start: None, mail_draft: None }
+    }
 }
 
 pub struct Draft {
@@ -109,7 +122,7 @@ pub struct Template {
 impl Template {
     pub fn new(kind: &str, from: String) -> Template {
         Template {
-            meta: DraftMeta { kind: kind.into(), ref_id: None, ref_account: None, ref_mailbox: None },
+            meta: DraftMeta::new(kind),
             from,
             to: vec![],
             cc: vec![],
@@ -156,7 +169,7 @@ pub fn load_draft(path: &Path) -> Result<Draft> {
     let meta = std::fs::read_to_string(path.with_extension("json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(DraftMeta { kind: "new".into(), ref_id: None, ref_account: None, ref_mailbox: None });
+        .unwrap_or_else(|| DraftMeta::new("new"));
     Ok(Draft { path: path.to_path_buf(), meta, cursor_line: 8, original })
 }
 
@@ -221,6 +234,8 @@ pub fn parse_draft(d: &Draft) -> Result<Outgoing> {
         body: String::new(),
         attachments: vec![],
         visible: false,
+        quoted: String::new(),
+        delete_after: d.meta.mail_draft.clone(),
     };
     if o.reference.is_none() && !matches!(o.kind, OutKind::New) {
         o.kind = OutKind::New;
@@ -246,11 +261,29 @@ pub fn parse_draft(d: &Draft) -> Result<Outgoing> {
             _ => {}
         }
     }
-    o.body = body.trim_matches('\n').to_string();
+    // Split off termpost's reference quote: the native send keeps Mail's own.
+    let (own, quoted) = match d.meta.quote_start.as_deref().filter(|q| !q.is_empty()).and_then(|q| find_line(body, q)) {
+        Some(i) => (&body[..i], body[i..].trim_matches('\n')),
+        None => (body, ""),
+    };
+    o.body = own.trim_matches('\n').to_string();
+    o.quoted = quoted.to_string();
     if o.to.is_empty() && o.cc.is_empty() && o.bcc.is_empty() {
         bail!("no recipients");
     }
     Ok(o)
+}
+
+/// Byte offset of the line equal to `line` (ignoring surrounding spaces).
+fn find_line(text: &str, line: &str) -> Option<usize> {
+    let mut off = 0;
+    for l in text.split_inclusive('\n') {
+        if l.trim() == line.trim() {
+            return Some(off);
+        }
+        off += l.len();
+    }
+    None
 }
 
 pub fn unchanged(d: &Draft) -> bool {

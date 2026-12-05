@@ -25,7 +25,7 @@ use std::{
 };
 
 pub const COMMANDS: &[&str] = &[
-    "accounts", "mailboxes", "list", "search", "read", "draft", "send", "outbox", "cancel", "mark", "calendars", "events", "event",
+    "accounts", "mailboxes", "list", "search", "read", "drafts", "draft", "send", "outbox", "cancel", "mark", "calendars", "events", "event",
     "themes", "agent-guide",
 ];
 
@@ -39,10 +39,14 @@ MAIL — READ
                | --drafts | --all | --mailbox NAME|ID   (NAME may be "Account/Path")
   termpost search TEXT [--limit N]     search every mailbox (sender, subject, preview)
   termpost read ID [--thread]          one message (or its whole conversation) as text
+  termpost drafts                      termpost's postponed drafts and Mail.app's Drafts folders
 
 MAIL — WRITE
   termpost draft [compose options] [--open]
         Save a draft (resume it in the TUI with <Space>d), or --open it in Mail.app.
+  termpost draft --draft MAIL_ID       copy a Mail.app draft into an editable termpost draft
+  termpost send --draft MAIL_ID|PATH   send a Mail.app draft or a termpost draft file
+        (a sent Mail.app draft is removed from its Drafts folder)
   termpost send  [compose options] [--delay SECS | --at "YYYY-MM-DD HH:MM"] [--wait]
         Queue for sending. It waits in the outbox for Mail's "Undo send delay"
         (or config send_delay) and can be cancelled until then. --wait blocks
@@ -166,6 +170,7 @@ fn dispatch(cmd: &str, rest: &[String], cfg: &Config) -> Result<Value> {
         "draft" => compose_cmd(rest, cfg, false),
         "send" => compose_cmd(rest, cfg, true),
         "outbox" => Ok(outbox_json()),
+        "drafts" => drafts(),
         "cancel" => {
             let a = Args::parse(rest, &[])?;
             let id = a.pos.first().ok_or_else(|| anyhow!("usage: termpost cancel ID"))?;
@@ -398,8 +403,35 @@ fn addr_list(a: &Args, k: &str) -> Vec<(String, String)> {
 fn compose_cmd(rest: &[String], cfg: &Config, send: bool) -> Result<Value> {
     let a = Args::parse(
         rest,
-        &["to", "cc", "bcc", "subject", "body", "body-file", "attach", "from", "reply", "reply-all", "forward", "file", "delay", "at"],
+        &["to", "cc", "bcc", "subject", "body", "body-file", "attach", "from", "reply", "reply-all", "forward", "file", "delay", "at", "draft"],
     )?;
+    // --draft: a Mail.app draft (numeric ID) or a termpost draft file.
+    let existing = match a.get("draft") {
+        Some(v) if v.parse::<i64>().is_ok() => {
+            let m = MailDb::open()?.with_accounts()?;
+            let row = m.row(v)?;
+            let t = m.ctx(cfg).import_mail_draft(&row, &actions::mail_signatures())?;
+            Some((compose::write_draft(t)?, true))
+        }
+        Some(path) => Some((compose::load_draft(&compose::expand(path)).with_context(|| format!("reading draft {path}"))?, false)),
+        None => None,
+    };
+    let generated = existing.as_ref().map(|e| e.1).unwrap_or(true);
+    let mut draft = match existing {
+        Some((d, _)) => d,
+        None => build_draft(&a, cfg)?,
+    };
+    if let Some(f) = a.get("file") {
+        // A complete draft from the caller replaces the text (meta kept).
+        let text = std::fs::read_to_string(compose::expand(f)).with_context(|| format!("reading {f}"))?;
+        std::fs::write(&draft.path, &text)?;
+        draft.original = text;
+    }
+    finish_compose(&a, cfg, send, draft, generated)
+}
+
+/// The draft described by the compose options.
+fn build_draft(a: &Args, cfg: &Config) -> Result<compose::Draft> {
     let body = match (a.get("body"), a.get("body-file")) {
         (Some("-"), _) | (_, Some("-")) => {
             let mut s = String::new();
@@ -459,20 +491,15 @@ fn compose_cmd(rest: &[String], cfg: &Config, send: bool) -> Result<Value> {
         t.signature = ctx.signature_for(&t.from);
     }
     t.text = body.unwrap_or_default();
+    compose::write_draft(t)
+}
 
-    let mut draft = compose::write_draft(t)?;
-    if let Some(f) = a.get("file") {
-        // A complete draft from the caller replaces the generated one (meta kept).
-        let text = std::fs::read_to_string(compose::expand(f)).with_context(|| format!("reading {f}"))?;
-        std::fs::write(&draft.path, &text)?;
-        draft.original = text;
-    }
-
+fn finish_compose(a: &Args, cfg: &Config, send: bool, draft: compose::Draft, generated: bool) -> Result<Value> {
     if !send {
         if a.flag("open") {
             let mut o = compose::parse_draft(&draft)?;
             o.visible = true;
-            actions::send(&o)?;
+            actions::send(&o, cfg.native_send())?;
             compose::discard(&draft.path);
             return Ok(json!({"opened_in_mail": true, "subject": o.subject}));
         }
@@ -481,14 +508,16 @@ fn compose_cmd(rest: &[String], cfg: &Config, send: bool) -> Result<Value> {
             "draft": draft.path,
             "subject": o.as_ref().map(|o| o.subject.clone()),
             "to": o.as_ref().map(|o| o.to.iter().map(|x| x.1.clone()).collect::<Vec<_>>()),
-            "note": "Resume it in the termpost TUI with <Space>d, or send it with `termpost send --file <draft>`.",
+            "note": "Edit the file if needed, then `termpost send --draft <path>` — or resume it in the TUI with <Space>d.",
         }));
     }
 
     let o = match compose::parse_draft(&draft) {
         Ok(o) => o,
         Err(e) => {
-            compose::discard(&draft.path);
+            if generated {
+                compose::discard(&draft.path);
+            }
             return Err(e);
         }
     };
@@ -528,6 +557,27 @@ fn compose_cmd(rest: &[String], cfg: &Config, send: bool) -> Result<Value> {
         v["status"] = json!("queued");
     }
     Ok(v)
+}
+
+fn drafts() -> Result<Value> {
+    let mut out: Vec<Value> = compose::list_drafts()
+        .into_iter()
+        .map(|(p, subj, to)| json!({"source": "termpost", "draft": p, "subject": subj, "to": to}))
+        .collect();
+    let m = MailDb::open()?;
+    for r in db::load_messages(&m.conn, &Scope::AllDrafts, &m.boxes, "", 100)? {
+        let to = db::recipients(&m.conn, r.id).map(|rc| rc.to.into_iter().map(|x| x.1).collect::<Vec<_>>()).unwrap_or_default();
+        let mb = m.mbox(r.mailbox);
+        out.push(json!({
+            "source": "mail",
+            "id": r.id,
+            "date": iso(r.date),
+            "account": mb.map(|b| m.account_name(&b.account, &b.scheme)),
+            "subject": r.subject,
+            "to": to,
+        }));
+    }
+    Ok(json!(out))
 }
 
 fn outbox_json() -> Value {

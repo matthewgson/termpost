@@ -129,6 +129,15 @@ After you save and quit the editor, choose what happens next:
 | `p` | postpone (resume with `<Space>d`) |
 | `D` | discard |
 
+Drafts you saved in Mail.app (on the Mac, iPhone or the web) are listed under
+`<Space>d` too. `Enter` on a message in a Drafts mailbox does the same thing:
+it opens the draft in your editor. When you send it, the Mail.app copy is
+deleted.
+
+The quoted original below your text is for reference. Mail.app adds its own
+quote of the original when the message is sent, so edits to the quote are not
+kept.
+
 In Neovim, `<C-x><C-k>` completes addresses of people you've emailed.
 
 When you send, the message waits in termpost's outbox for the delay set in
@@ -136,6 +145,17 @@ Mail.app's Settings → Composing → **Undo send delay** (10 s by default).
 `send_delay` in the config overrides it. The statusline counts down, and `u`
 cancels the send and reopens the draft. `:outbox` lists anything queued or
 failed.
+
+To send, termpost opens Mail's own compose window, pastes your text, checks
+that it arrived intact, and sends it. Mail comes to the front for about half a
+second and then focus returns to your terminal. This is what makes the message
+look hand-written to recipients. If a script sets a message's text instead,
+Mail wraps it in a hidden quote block, so it looks quoted in other mail apps
+(Apple bug FB11734014). If the paste can't be verified, for example because
+you typed into Mail at that moment, termpost discards that window and sends
+with the scripted method. `send_method = "script"` makes it never bring Mail
+forward. This needs Accessibility permission for your terminal (System
+Settings → Privacy & Security → Accessibility).
 
 Events are edited the same way, with `Title:`, `Calendar:`, `Start:`,
 `End:`, `All-day:`, `Location:`, `URL:` and `Alerts:` headers, then notes.
@@ -151,6 +171,8 @@ termpost list --unread --limit 20
 termpost search "budget meeting"
 termpost read 123456 --thread
 termpost draft --reply 123456 --body "Thanks, Thursday works."
+termpost drafts                       # termpost's and Mail.app's drafts
+termpost send --draft 123456          # send a draft saved in Mail.app
 termpost send --to ada@example.com --subject "Report" --body-file body.txt --attach report.pdf
 termpost outbox                       # queued / failed
 termpost cancel 3fa9c1                # within the undo delay
@@ -175,6 +197,10 @@ printed by `termpost agent-guide`) is a short guide written for agents.
   it in Mail.app otherwise.
 * Messages are sent as plain text. Use `m` at the send prompt to finish one
   in Mail.app when you need rich formatting.
+* Sending briefly brings Mail.app to the front (see Composing).
+* `--no-quote` on the command line only affects the draft file. Mail.app
+  still quotes the original in replies if "Include original message text"
+  is on in its settings.
 * EventKit can't invite attendees or send RSVPs. Invitations show everyone's
   status, and you reply in Mail.app or Calendar.app.
 * Mail's database is Apple's private format and may change with macOS

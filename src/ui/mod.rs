@@ -396,7 +396,7 @@ fn which_key(f: &mut Frame, app: &App, area: Rect) {
             WK("s", "split mail | calendar"),
             WK("m", "mail only"),
             WK("k", "calendar only"),
-            WK("d", "postponed drafts"),
+            WK("d", "drafts (termpost + Mail)"),
             WK("C", "show/hide calendars"),
             WK("t", "theme"),
             WK("r", "refresh / check mail"),
@@ -514,6 +514,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("<Space>C", "show / hide calendars"),
             ("<Space>t", "theme picker (live preview)  · :theme <name>"),
             ("u", "undo send (while “sending in Ns” shows)  · :outbox"),
+            ("<CR> / e", "on a message in Drafts: continue writing it in your editor"),
+            ("<Space>d", "drafts — termpost's and Mail.app's"),
         ],
     ),
     (

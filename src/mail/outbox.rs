@@ -158,11 +158,12 @@ pub fn deliver(id: &str) -> Result<()> {
         return Ok(());
     }
     let q: Queued = serde_json::from_str(&std::fs::read_to_string(&sending)?)?;
-    let result = actions::send(&q.out);
+    let native = crate::config::Config::load().0.native_send();
+    let result = actions::send(&q.out, native);
     let _ = std::fs::remove_file(file(id, "pid"));
     match result {
-        Ok(_) => {
-            log_sent(&q);
+        Ok(how) => {
+            log_sent(&q, if how.contains("scripted") { "script" } else { "native" });
             if let Some(d) = &q.draft {
                 compose::discard(d);
             }
@@ -178,7 +179,7 @@ pub fn deliver(id: &str) -> Result<()> {
     }
 }
 
-fn log_sent(q: &Queued) {
+fn log_sent(q: &Queued, method: &str) {
     use std::io::Write;
     let line = serde_json::json!({
         "id": q.id,
@@ -186,6 +187,7 @@ fn log_sent(q: &Queued) {
         "subject": q.out.subject,
         "to": q.out.to.iter().chain(&q.out.cc).chain(&q.out.bcc).map(|x| x.1.clone()).collect::<Vec<_>>(),
         "source": q.source,
+        "method": method,
     });
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir().join("sent.jsonl")) {
         let _ = writeln!(f, "{line}");

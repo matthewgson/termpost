@@ -3,7 +3,7 @@
 
 use super::{
     actions::{Account, MsgRef},
-    compose::{self, DraftMeta},
+    compose::{self, DraftMeta, Template},
     db::{self, Mailbox, MsgRow, Role},
     msg::{self, Parsed},
 };
@@ -134,7 +134,13 @@ impl<'a> Ctx<'a> {
             (s, b)
         };
         Ok(Prepared {
-            meta: DraftMeta { kind: kind.into(), ref_id: Some(rf.id), ref_account: Some(rf.account), ref_mailbox: Some(rf.mailbox) },
+            meta: DraftMeta {
+                ref_id: Some(rf.id),
+                ref_account: Some(rf.account),
+                ref_mailbox: Some(rf.mailbox),
+                quote_start: quoted.lines().next().map(str::to_string),
+                ..DraftMeta::new(kind)
+            },
             from,
             to,
             cc,
@@ -142,4 +148,101 @@ impl<'a> Ctx<'a> {
             quoted,
         })
     }
+
+    /// Turn a message in a Mail.app Drafts mailbox into a termpost draft.
+    /// Replies are linked back to the original (so Mail threads and quotes
+    /// it natively); the Mail draft is deleted once the message is sent.
+    pub fn import_mail_draft(&self, row: &MsgRow, signatures: &[String]) -> anyhow::Result<Template> {
+        let mb = self.mbox(row.mailbox).ok_or_else(|| anyhow::anyhow!("unknown mailbox"))?;
+        if mb.role != Role::Drafts {
+            anyhow::bail!("message {} is not in a Drafts mailbox", row.id);
+        }
+        let parsed = msg::load(row.id, mb).ok_or_else(|| anyhow::anyhow!("Mail.app hasn't stored this draft's contents yet"))?;
+        let text = msg::editable_text(&parsed).replace('\u{a0}', " ");
+        let original = (!parsed.in_reply_to.is_empty()).then(|| db::find_by_message_id(self.conn, &parsed.in_reply_to)).flatten().or_else(|| {
+            let subj = if parsed.subject.is_empty() { &row.subject } else { &parsed.subject };
+            if !subj.to_lowercase().starts_with("re:") {
+                return None;
+            }
+            let people: Vec<String> = parsed.to.iter().chain(&parsed.cc).map(|x| x.1.clone()).collect();
+            let drafts: Vec<i64> = self.boxes.iter().filter(|b| b.role == Role::Drafts).map(|b| b.id).collect();
+            db::find_reply_target(self.conn, subj, &people, &drafts)
+        });
+
+        let mut t = Template::new("new", compose::fmt_list(&parsed.from));
+        if t.from.is_empty() {
+            t.from = self.from_for_account(Some(&mb.account));
+        }
+        let (own, quote) = match (&original, split_quote(&text)) {
+            (Some(_), Some(i)) => (text[..i].to_string(), text[i..].trim_matches('\n').to_string()),
+            _ => (text.clone(), String::new()),
+        };
+        t.text = strip_signature(&own, signatures).trim_matches('\n').to_string();
+        if let Some(orig) = &original {
+            if let Some(rf) = self.msg_ref(orig, false) {
+                t.meta = DraftMeta {
+                    ref_id: Some(rf.id),
+                    ref_account: Some(rf.account),
+                    ref_mailbox: Some(rf.mailbox),
+                    quote_start: quote.lines().next().map(str::to_string),
+                    ..DraftMeta::new("reply")
+                };
+                t.body = quote;
+            }
+        }
+        t.meta.mail_draft = self.msg_ref(row, false);
+        t.to = parsed.to.clone();
+        t.cc = parsed.cc.clone();
+        t.bcc = parsed.bcc.clone();
+        t.subject = if parsed.subject.is_empty() { row.subject.clone() } else { parsed.subject.clone() };
+        for a in &parsed.attachments {
+            if let Some(p) = msg::materialize_attachment(row.id, mb, a) {
+                t.attach.push(p.display().to_string());
+            }
+        }
+        Ok(t)
+    }
+}
+
+/// Byte offset of the first quote header ("On …, X wrote:", possibly
+/// prefixed with ">" or wrapped over two lines).
+fn split_quote(text: &str) -> Option<usize> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut off = 0;
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim().trim_start_matches(['>', ' ']);
+        let next = lines.get(i + 1).map(|n| n.trim().trim_start_matches(['>', ' '])).unwrap_or("");
+        if msg::is_quote_header(t) || (t.starts_with("On ") && next.ends_with("wrote:")) {
+            return Some(off);
+        }
+        off += l.len();
+    }
+    None
+}
+
+/// Drop a trailing copy of one of Mail's signatures (Mail adds it again when
+/// sending). Only exact matches (ignoring whitespace) are removed.
+fn strip_signature(text: &str, signatures: &[String]) -> String {
+    let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace() && *c != '*').collect::<String>();
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    for sig in signatures {
+        let ns = norm(sig);
+        if ns.len() < 8 {
+            continue;
+        }
+        for k in (0..lines.len()).rev() {
+            let suffix = norm(&lines[k..].join("\n"));
+            if suffix == ns {
+                let mut keep = &lines[..k];
+                while keep.last().map(|l| l.trim().is_empty() || l.trim() == "--").unwrap_or(false) {
+                    keep = &keep[..keep.len() - 1];
+                }
+                return keep.join("\n");
+            }
+            if suffix.len() > ns.len() {
+                break;
+            }
+        }
+    }
+    text.to_string()
 }

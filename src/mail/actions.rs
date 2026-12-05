@@ -45,6 +45,13 @@ pub struct Outgoing {
     pub attachments: Vec<PathBuf>,
     /// Open the message in Mail.app instead of sending it.
     pub visible: bool,
+    /// termpost's own quote of the original (replies/forwards). Used only by
+    /// the scripted fallback; the native path keeps Mail's own quote.
+    #[serde(default)]
+    pub quoted: String,
+    /// A Mail.app draft this message was resumed from: deleted once sent.
+    #[serde(default)]
+    pub delete_after: Option<MsgRef>,
 }
 
 pub fn run_jxa(script: &str) -> Result<String> {
@@ -117,6 +124,28 @@ pub fn accounts() -> Result<Vec<Account>> {
     Ok(a)
 }
 
+/// Mail.app's signatures (plain text), cached for a day.
+pub fn mail_signatures() -> Vec<String> {
+    let p = crate::config::cache_dir().join("signatures.json");
+    let fresh = std::fs::metadata(&p)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map(|e| e.as_secs() < 86400).unwrap_or(false))
+        .unwrap_or(false);
+    if fresh {
+        if let Some(v) = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str(&s).ok()) {
+            return v;
+        }
+    }
+    let v: Vec<String> = run_jxa(r#"JSON.stringify(Application("Mail").signatures().map(s => s.content()))"#)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if let Ok(s) = serde_json::to_string(&v) {
+        let _ = std::fs::write(&p, s);
+    }
+    v
+}
+
 pub fn set_read(refs: &[MsgRef], read: bool) -> Result<String> {
     run_jxa(&script(&(refs, read), "String(each(P[0], m => { m.readStatus = P[1]; }));"))
 }
@@ -137,32 +166,158 @@ pub fn check_mail() -> Result<String> {
     run_jxa("Application('Mail').checkForNewMail(); 'ok'")
 }
 
-pub fn send(o: &Outgoing) -> Result<String> {
+/// Native composing: Mail.app wraps any text a script assigns to a message
+/// in a hidden "cite" blockquote (FB11734014), so recipients' apps show it as
+/// quoted. Instead we open Mail's real compose window (reply/forward keep
+/// Mail's own quote, threading and signature), paste the text at the top, check
+/// it landed exactly, and send. Mail is in front for about half a second;
+/// the previous app and the clipboard are restored afterwards.
+const NATIVE: &str = r#"
+ObjC.import('AppKit');
+const SE = Application("System Events");
+const norm = s => String(s).replace(/\s+/g, "");
+function findWebArea(el, d) {
+  if (d > 6) return null;
+  let kids = []; try { kids = el.uiElements(); } catch (e) { return null; }
+  for (const k of kids) {
+    let r = ""; try { r = k.role(); } catch (e) {}
+    if (r === "AXWebArea") return k;
+    if (r === "AXGroup" || r === "AXScrollArea" || r === "AXSplitGroup") { const f = findWebArea(k, d + 1); if (f) return f; }
+  }
+  return null;
+}
+function texts(el, limit) {
+  let out = "";
+  (function walk(e, d) {
+    if (out.length >= limit || d > 14) return;
+    let kids = []; try { kids = e.uiElements(); } catch (x) { return; }
+    for (const k of kids) {
+      if (out.length >= limit) return;
+      let r = ""; try { r = k.role(); } catch (x) {}
+      if (r === "AXStaticText") { try { out += String(k.value()); } catch (x) {} } else walk(k, d + 1);
+    }
+  })(el, 0);
+  return out;
+}
+function composeWindow(title) {
+  const mp = SE.processes.byName("Mail");
+  for (let i = 0; i < 80; i++) {
+    try {
+      const ws = mp.windows.whose({name: title});
+      if (ws.length > 0) { const wa = findWebArea(ws[0], 0); if (wa) return [ws[0], wa]; }
+    } catch (e) {}
+    delay(0.1);
+  }
+  throw new Error("compose window not found");
+}
+function savePB(pb) {
+  const items = [], its = pb.pasteboardItems;
+  if (!its || its.isNil()) return items;
+  for (let i = 0; i < its.count; i++) {
+    const it = its.objectAtIndex(i), types = it.types, rec = [];
+    for (let j = 0; j < types.count; j++) { const t = types.objectAtIndex(j), d = it.dataForType(t); if (d && !d.isNil()) rec.push([t, d]); }
+    items.push(rec);
+  }
+  return items;
+}
+function restorePB(pb, items) {
+  pb.clearContents;
+  if (!items.length) return;
+  const arr = $.NSMutableArray.alloc.init;
+  for (const rec of items) { const it = $.NSPasteboardItem.alloc.init; for (const [t, d] of rec) it.setDataForType(d, t); arr.addObject(it); }
+  pb.writeObjects(arr);
+}
+function discardWindow(win) {
+  try { win.buttons.whose({subrole: "AXCloseButton"})[0].click(); } catch (e) {}
+  for (let i = 0; i < 20; i++) { try { if (win.sheets.length > 0) { win.sheets[0].buttons[1].click(); return; } } catch (e) {} delay(0.1); }
+}
+function nativeInsert(o, text, files, stayInMail) {
+  const [win, body] = composeWindow(o.subject() || "New Message");
+  const before = norm(texts(body, 400)).slice(0, 120);
+  const pb = $.NSPasteboard.generalPasteboard;
+  const saved = savePB(pb);
+  let front = null; try { front = SE.processes.whose({frontmost: true})[0].name(); } catch (e) {}
+  try {
+    M.activate();
+    for (let i = 0; i < 40; i++) { try { if (SE.processes.byName("Mail").frontmost()) break; } catch (e) {} delay(0.05); }
+    try { win.actions.byName("AXRaise").perform(); } catch (e) {}
+    body.focused = true; delay(0.1);
+    if (files.length) {
+      // attachments first (they end up between the text and the signature)
+      const urls = $.NSMutableArray.alloc.init;
+      for (const f of files) urls.addObject($.NSURL.fileURLWithPath(f));
+      pb.clearContents; pb.writeObjects(urls);
+      SE.keyCode(126, {using: "command down"});
+      SE.keystroke("v", {using: "command down"});
+      delay(0.4 + 0.2 * files.length);
+    }
+    pb.clearContents; pb.setStringForType($(text), $.NSPasteboardTypeString);
+    SE.keyCode(126, {using: "command down"});
+    SE.keystroke("v", {using: "command down"});
+    delay(0.35);
+  } finally {
+    if (!stayInMail && front && front !== "Mail") { try { SE.processes.byName(front).frontmost = true; } catch (e) {} }
+    delay(0.05);
+    restorePB(pb, saved);
+  }
+  const want = norm(text) + before;
+  const got = norm(texts(body, text.length + 600));
+  if (!got.startsWith(want)) { discardWindow(win); throw new Error("NATIVE_FAILED: text in the compose window didn't match (typing while it was pasted?) got=" + got.slice(0, 80)); }
+}
+"#;
+
+pub fn send(o: &Outgoing, native: bool) -> Result<String> {
     let body = r#"
+const full = P.quoted ? P.body + "\n\n" + P.quoted : P.body;
+const win = P.native || P.visible;
 let o;
 if (P.kind === "new") {
-  o = M.OutgoingMessage({subject: P.subject, content: P.body, visible: P.visible});
+  o = M.OutgoingMessage(P.native ? {subject: P.subject, visible: true} : {subject: P.subject, content: full, visible: true});
   M.outgoingMessages.push(o);
 } else {
   const m = msg(P.ref);
   o = P.kind === "forward"
-    ? M.forward(m, {openingWindow: P.visible})
-    : M.reply(m, {openingWindow: P.visible, replyToAll: P.kind === "replyall"});
-  for (const list of [o.toRecipients, o.ccRecipients, o.bccRecipients]) {
-    list().forEach(x => M.delete(x));
-  }
+    ? M.forward(m, {openingWindow: win})
+    : M.reply(m, {openingWindow: win, replyToAll: P.kind === "replyall"});
+  for (const list of [o.toRecipients, o.ccRecipients, o.bccRecipients]) list().forEach(x => M.delete(x));
   o.subject = P.subject;
   // Mail ignores `content =` on replies/forwards; inserting a paragraph works.
-  o.content.paragraphs.push(M.Paragraph({}, P.body));
+  if (!P.native) o.content.paragraphs.push(M.Paragraph({}, full));
 }
 if (P.from) o.sender = P.from;
 for (const [n, a] of P.to) o.toRecipients.push(M.ToRecipient({address: a, name: n}));
 for (const [n, a] of P.cc) o.ccRecipients.push(M.CcRecipient({address: a, name: n}));
 for (const [n, a] of P.bcc) o.bccRecipients.push(M.BccRecipient({address: a, name: n}));
-for (const f of P.attachments) o.content.attachments.push(M.Attachment({fileName: Path(f)}));
-if (P.visible) { M.activate(); "opened" } else { o.send(); "sent" }
+if (!P.native) for (const f of P.attachments) o.content.attachments.push(M.Attachment({fileName: Path(f)}));
+if (P.native) {
+  try { nativeInsert(o, P.body.replace(/\s+$/, "") + "\n", P.attachments, P.visible); }
+  catch (e) { const s = String(e); throw new Error(s.indexOf("NATIVE_FAILED") >= 0 ? s : "NATIVE_FAILED: " + s); }
+}
+let result;
+if (P.visible) { M.activate(); result = "opened"; }
+else {
+  if (o.send() === false) throw new Error("Mail.app refused to send the message");
+  result = P.native ? "sent" : "sent (scripted)";
+}
+if (P.delete_after && !P.visible) { try { M.delete(msg(P.delete_after)); } catch (e) {} }
+result
 "#;
-    run_jxa(&script(o, body))
+    #[derive(Serialize)]
+    struct Params<'a> {
+        #[serde(flatten)]
+        o: &'a Outgoing,
+        native: bool,
+    }
+    if native {
+        match run_jxa(&format!("{NATIVE}\n{}", script(&Params { o, native: true }, body))) {
+            Ok(r) => return Ok(r),
+            // Couldn't paste/verify (no Accessibility, screen locked, typing):
+            // the half-made window is gone, so fall back to scripted text.
+            Err(e) if e.to_string().contains("NATIVE_FAILED") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    run_jxa(&format!("{NATIVE}\n{}", script(&Params { o, native: false }, body)))
 }
 
 /// Open a message in Mail.app via its message: URL.

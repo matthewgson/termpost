@@ -133,6 +133,7 @@ pub enum PickValue {
     Calendar(String),
     Theme(String),
     Outbox(String),
+    MailDraft(i64),
 }
 
 pub struct PickItem {
@@ -1220,21 +1221,62 @@ impl App {
     }
 
     pub fn open_drafts_picker(&mut self) {
-        let items: Vec<PickItem> = compose::list_drafts()
+        let mut items: Vec<PickItem> = compose::list_drafts()
             .into_iter()
             .map(|(p, subj, to)| PickItem {
                 label: if subj.is_empty() { "(no subject)".into() } else { subj },
-                detail: to,
+                detail: format!("termpost · {to}"),
                 icon: self.icons.get("drafts"),
                 value: PickValue::Draft(p),
                 checked: None,
             })
             .collect();
+        if let Some(m) = self.mail.as_ref() {
+            for r in db::load_messages(&m.conn, &Scope::AllDrafts, &m.boxes, "", 100).unwrap_or_default() {
+                let acct = self.mbox(r.mailbox).map(|b| self.account_name(&b.account)).unwrap_or_default();
+                items.push(PickItem {
+                    label: if r.subject.is_empty() { "(no subject)".into() } else { r.subject.clone() },
+                    detail: format!("Mail · {acct} · {}", util::list_date(r.date)),
+                    icon: self.icons.get("mail"),
+                    value: PickValue::MailDraft(r.id),
+                    checked: None,
+                });
+            }
+        }
         if items.is_empty() {
-            self.notify("No postponed drafts", Level::Info);
+            self.notify("No drafts", Level::Info);
             return;
         }
-        self.popup = Popup::Picker(Picker { title: "Postponed drafts".into(), items, query: String::new(), sel: 0, sticky: false });
+        self.popup = Popup::Picker(Picker { title: "Drafts — termpost and Mail.app".into(), items, query: String::new(), sel: 0, sticky: false });
+    }
+
+    /// The selected message, if it lives in a Drafts mailbox.
+    fn draft_under_cursor(&self) -> Option<MsgRow> {
+        let m = self.mail.as_ref()?;
+        let row = if self.focus == Focus::Reader {
+            m.reader.as_ref().and_then(|r| r.rows.get(r.focus)).cloned()
+        } else {
+            m.rows.get(m.sel).cloned()
+        }?;
+        (self.mbox(row.mailbox)?.role == Role::Drafts).then_some(row)
+    }
+
+    /// Copy a Mail.app draft into a termpost draft and open it in the editor.
+    /// When it is sent, the Mail.app draft is deleted.
+    pub fn resume_mail_draft(&mut self, row: MsgRow) {
+        if !self.ensure_accounts() {
+            return;
+        }
+        self.refresh_address_book();
+        let sigs = actions::mail_signatures();
+        match self.ctx().map(|c| c.import_mail_draft(&row, &sigs)) {
+            Some(Ok(t)) => match compose::write_draft(t) {
+                Ok(d) => self.editor_job = Some(EditorJob::Mail(d)),
+                Err(e) => self.notify(format!("{e:#}"), Level::Error),
+            },
+            Some(Err(e)) => self.notify(format!("Can't open draft: {e:#}"), Level::Error),
+            None => {}
+        }
     }
 
     pub fn editor_done(&mut self, job: EditorJob, ok: bool) {
@@ -1245,7 +1287,7 @@ impl App {
                     self.notify("Editor exited with an error — draft kept", Level::Warn);
                     return;
                 }
-                if compose::unchanged(&d) && d.meta.kind == "new" {
+                if compose::unchanged(&d) && d.meta.kind == "new" && d.meta.mail_draft.is_none() {
                     compose::discard(&d.path);
                     self.notify("Draft discarded (no changes)", Level::Info);
                     return;
@@ -1291,8 +1333,9 @@ impl App {
             o.visible = true;
             let path = d.path.clone();
             self.notify("Opening in Mail.app…", Level::Info);
+            let native = self.cfg.native_send();
             self.spawn_action("Opened draft in Mail.app", move || {
-                let r = actions::send(&o as &Outgoing)?;
+                let r = actions::send(&o as &Outgoing, native)?;
                 compose::discard(&path);
                 Ok(r)
             });
@@ -1912,6 +1955,12 @@ impl App {
         if key == "u" && self.pending.is_empty() && self.outbox_watch.iter().any(|w| !w.sending) && self.undo_send() {
             return;
         }
+        // Enter / e on a message in a Drafts mailbox: continue writing it here.
+        if (key == "<CR>" || key == "e") && self.pending.is_empty() && matches!(self.focus, Focus::List | Focus::Reader) {
+            if let Some(row) = self.draft_under_cursor() {
+                return self.resume_mail_draft(row);
+            }
+        }
         // counts (mail only; calendar uses digits for views)
         if self.pending.is_empty() && self.focus != Focus::Cal {
             if let Some(d) = key.chars().next().filter(|c| c.is_ascii_digit() && key.len() == 1) {
@@ -2528,7 +2577,8 @@ impl App {
                     "p" | "q" | "<Esc>" => self.notify(format!("Draft postponed — <Space>d to resume ({})", d.path.file_name().unwrap_or_default().to_string_lossy()), Level::Info),
                     "D" => {
                         compose::discard(&d.path);
-                        self.notify("Draft discarded", Level::Info);
+                        let kept = if d.meta.mail_draft.is_some() { " (the Mail.app draft is kept)" } else { "" };
+                        self.notify(format!("Draft discarded{kept}"), Level::Info);
                     }
                     _ => self.popup = Popup::Confirm(Confirm::Send(d)),
                 },
@@ -2606,6 +2656,11 @@ impl App {
                 Err(e) => self.notify(format!("{e:#}"), Level::Error),
             },
             PickValue::Attachment(id, i) => self.open_attachment(id, i),
+            PickValue::MailDraft(id) => {
+                if let Some(row) = self.mail.as_ref().and_then(|m| db::load_row(&m.conn, id).ok()) {
+                    self.resume_mail_draft(row);
+                }
+            }
             PickValue::Outbox(id) => match outbox::cancel(&id) {
                 Ok(q) => {
                     self.outbox_watch.retain(|w| w.id != id);

@@ -30,6 +30,17 @@ termpost draft --reply 123456 --body "Thanks, Thursday works."   # recipients, R
 The user can review and send drafts from the termpost TUI (`<Space>d`).
 `--open` puts the draft in a Mail.app compose window instead.
 
+Drafts the user saved in Mail.app (on any device) work too:
+
+```sh
+termpost drafts                         # termpost drafts ("draft": path) and Mail drafts ("id")
+termpost draft --draft 123456           # copy Mail draft 123456 into an editable file
+termpost send --draft 123456 --wait     # send a Mail draft as it is
+termpost send --draft ~/…/drafts/x.eml  # send a termpost draft file (after editing it)
+```
+
+A Mail draft that is sent this way is removed from its Drafts folder.
+
 Send:
 
 ```sh
@@ -51,6 +62,10 @@ termpost send --to a@example.com --cc b@example.com --subject "Report" \
   override, and `--no-quote` / `--no-signature` to skip the quote or signature.
 * Bodies are plain text. Literal `\n` in `--body` becomes a newline. For
   longer text prefer `--body-file` or `--body -` with stdin.
+* termpost pastes the text into Mail's own compose window, so Mail.app
+  flashes to the front for about half a second when a message goes out.
+  Replies use Mail's own quote of the original, so the quote in a termpost
+  draft file is only for reference: edits to it are not sent.
 
 ## Calendar
 
