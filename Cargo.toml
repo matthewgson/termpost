@@ -1,0 +1,33 @@
+[package]
+name = "termpost"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, vim-flavoured terminal client for Apple Mail and Apple Calendar on macOS"
+license = "MIT"
+repository = "https://github.com/matthewgson/termpost"
+keywords = ["email", "calendar", "tui", "macos", "apple-mail"]
+categories = ["command-line-utilities", "email"]
+build = "build.rs"
+
+[[bin]]
+name = "termpost"
+path = "src/main.rs"
+
+[dependencies]
+ratatui = "0.30"
+rusqlite = { version = "0.43", features = ["bundled"] }
+mail-parser = { version = "1", features = ["full_encoding"] }
+html2text = "0.17"
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "1"
+dirs = "7"
+anyhow = "1"
+unicode-width = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

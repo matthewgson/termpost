@@ -1,0 +1,51 @@
+# termpost configuration — copy to ~/.config/termpost/config.toml
+
+# Colour scheme. Pick one live with <Space>t or :theme (saved here automatically).
+# gruvbox gruvbox-light tokyonight tokyonight-storm tokyonight-moon tokyonight-day
+# catppuccin catppuccin-macchiato catppuccin-frappe catppuccin-latte kanagawa
+# kanagawa-dragon rose-pine rose-pine-moon rose-pine-dawn nord everforest onedark
+# dracula nightfox github-dark solarized-dark solarized-light
+theme = "gruvbox"
+# Let your terminal's background show through.
+transparent = false
+# Nerd Font icons. Set false if you see boxes/question marks.
+icons = true
+
+# Editor for composing mail and editing events (default: $EDITOR, then nvim).
+# editor = "nvim"
+
+# Split view: fraction of width for mail; start split when the terminal is this wide.
+split_ratio = 0.56
+split_min_width = 150
+
+# day | week | month | year | agenda
+calendar_view = "week"
+week_start = "sunday"
+day_start_hour = 8
+
+# Mark a message read after the selection rests on it (ms). -1 = never.
+mark_read_delay_ms = 900
+# Group by conversation like Apple Mail (toggle live with zt).
+threads = true
+# comfortable (3-line rows) | compact (1-line rows)
+list_density = "comfortable"
+# Collapse quoted history in the reader (toggle per message with za).
+fold_quotes = true
+
+# Address used for new mail when no mailbox is selected.
+# default_from = "Your Name <you@example.edu>"
+
+# Seconds a sent message waits in the outbox, during which `u` (or
+# `termpost cancel ID`) undoes it. Unset = follow Mail.app's own
+# Settings → Composing → "Undo send delay" (default 10).
+# send_delay = 10
+
+# Mailboxes hidden from the sidebar (by name).
+hidden_mailboxes = ["Conversation History", "Journal", "Tasks", "Notes", "Outbox", "Scheduled", "SendLater", "Sync Issues", "[Gmail]Trash"]
+
+# Plain-text signatures by sending address.
+[signatures]
+# "you@example.edu" = """
+# Your Name
+# Department of Things, Example University
+# """

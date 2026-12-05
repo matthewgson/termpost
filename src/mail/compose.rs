@@ -1,0 +1,258 @@
+//! Compose drafts as plain files you edit in Neovim:
+//!
+//! ```text
+//! From: Ada Lovelace <ada@example.edu>
+//! To: Charles Babbage <charles@example.edu>
+//! Cc:
+//! Bcc:
+//! Subject: Re: Analytical engine
+//! Attach:
+//!
+//! body…
+//! ```
+
+use super::actions::{MsgRef, OutKind, Outgoing};
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DraftMeta {
+    pub kind: String, // new | reply | replyall | forward
+    pub ref_id: Option<i64>,
+    pub ref_account: Option<String>,
+    pub ref_mailbox: Option<String>,
+}
+
+pub struct Draft {
+    pub path: PathBuf,
+    pub meta: DraftMeta,
+    /// 1-based line to put the cursor on.
+    pub cursor_line: usize,
+    pub original: String,
+}
+
+pub fn fmt_addr(name: &str, addr: &str) -> String {
+    if name.trim().is_empty() || name == addr {
+        addr.to_string()
+    } else if name.contains(',') || name.contains('"') {
+        format!("\"{}\" <{addr}>", name.replace('"', ""))
+    } else {
+        format!("{name} <{addr}>")
+    }
+}
+
+pub fn fmt_list(v: &[(String, String)]) -> String {
+    v.iter().map(|(n, a)| fmt_addr(n, a)).collect::<Vec<_>>().join(", ")
+}
+
+/// Split "A <a@x>, \"B, C\" <b@x>, c@x" into (name, address) pairs.
+pub fn parse_list(s: &str) -> Vec<(String, String)> {
+    let mut parts = Vec::new();
+    let (mut cur, mut q, mut angle) = (String::new(), false, false);
+    for ch in s.chars() {
+        match ch {
+            '"' => q = !q,
+            '<' => angle = true,
+            '>' => angle = false,
+            ',' | ';' if !q && !angle => {
+                parts.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(ch);
+    }
+    parts.push(cur);
+    parts
+        .into_iter()
+        .filter_map(|p| {
+            let p = p.trim();
+            if p.is_empty() {
+                return None;
+            }
+            if let (Some(l), Some(r)) = (p.find('<'), p.rfind('>')) {
+                let name = p[..l].trim().trim_matches('"').trim().to_string();
+                Some((name, p[l + 1..r].trim().to_string()))
+            } else {
+                Some((String::new(), p.to_string()))
+            }
+        })
+        .collect()
+}
+
+pub fn quote(text: &str) -> String {
+    text.lines().map(|l| if l.is_empty() { ">".to_string() } else { format!("> {l}") }).collect::<Vec<_>>().join("\n")
+}
+
+pub fn drafts_dir() -> PathBuf {
+    let d = crate::config::data_dir().join("drafts");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+pub struct Template {
+    pub meta: DraftMeta,
+    pub from: String,
+    pub to: Vec<(String, String)>,
+    pub cc: Vec<(String, String)>,
+    pub bcc: Vec<(String, String)>,
+    pub subject: String,
+    pub attach: Vec<String>,
+    /// Your own message (empty when the editor opens for you to write it).
+    pub text: String,
+    /// Quoted original / forwarded message, below the signature.
+    pub body: String,
+    pub signature: Option<String>,
+}
+
+impl Template {
+    pub fn new(kind: &str, from: String) -> Template {
+        Template {
+            meta: DraftMeta { kind: kind.into(), ref_id: None, ref_account: None, ref_mailbox: None },
+            from,
+            to: vec![],
+            cc: vec![],
+            bcc: vec![],
+            subject: String::new(),
+            attach: vec![],
+            text: String::new(),
+            body: String::new(),
+            signature: None,
+        }
+    }
+}
+
+pub fn write_draft(t: Template) -> Result<Draft> {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f");
+    let path = drafts_dir().join(format!("{stamp}-{}.eml", t.meta.kind));
+    let mut s = String::new();
+    s.push_str(&format!("From: {}\n", t.from));
+    s.push_str(&format!("To: {}\n", fmt_list(&t.to)));
+    s.push_str(&format!("Cc: {}\n", fmt_list(&t.cc)));
+    s.push_str(&format!("Bcc: {}\n", fmt_list(&t.bcc)));
+    s.push_str(&format!("Subject: {}\n", t.subject));
+    s.push_str(&format!("Attach: {}\n", t.attach.join(", ")));
+    s.push('\n');
+    let body_line = 8;
+    s.push_str(t.text.trim_end());
+    s.push('\n');
+    if let Some(sig) = &t.signature {
+        s.push_str(&format!("\n-- \n{sig}\n"));
+    }
+    if !t.body.is_empty() {
+        s.push('\n');
+        s.push_str(&t.body);
+        s.push('\n');
+    }
+    std::fs::write(&path, &s)?;
+    std::fs::write(path.with_extension("json"), serde_json::to_string(&t.meta)?)?;
+    let cursor_line = if t.to.is_empty() { 2 } else { body_line };
+    Ok(Draft { path, meta: t.meta, cursor_line, original: s })
+}
+
+pub fn load_draft(path: &Path) -> Result<Draft> {
+    let original = std::fs::read_to_string(path)?;
+    let meta = std::fs::read_to_string(path.with_extension("json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(DraftMeta { kind: "new".into(), ref_id: None, ref_account: None, ref_mailbox: None });
+    Ok(Draft { path: path.to_path_buf(), meta, cursor_line: 8, original })
+}
+
+pub fn discard(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(path.with_extension("json"));
+}
+
+pub fn list_drafts() -> Vec<(PathBuf, String, String)> {
+    let mut v: Vec<(PathBuf, String, String)> = std::fs::read_dir(drafts_dir())
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().map(|x| x == "eml").unwrap_or(false))
+                .map(|p| {
+                    let s = std::fs::read_to_string(&p).unwrap_or_default();
+                    let get = |k: &str| {
+                        s.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string())).unwrap_or_default()
+                    };
+                    let subj = get("Subject:");
+                    let to = get("To:");
+                    (p, subj, to)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v
+}
+
+pub fn expand(p: &str) -> PathBuf {
+    if let Some(rest) = p.strip_prefix("~/") {
+        dirs::home_dir().unwrap_or_default().join(rest)
+    } else {
+        PathBuf::from(p)
+    }
+}
+
+/// Parse an edited draft into something Mail.app can send.
+pub fn parse_draft(d: &Draft) -> Result<Outgoing> {
+    let s = std::fs::read_to_string(&d.path)?;
+    let (head, body) = match s.find("\n\n") {
+        Some(i) => (&s[..i], &s[i + 2..]),
+        None => (s.as_str(), ""),
+    };
+    let mut o = Outgoing {
+        kind: match d.meta.kind.as_str() {
+            "reply" => OutKind::Reply,
+            "replyall" => OutKind::ReplyAll,
+            "forward" => OutKind::Forward,
+            _ => OutKind::New,
+        },
+        reference: match (&d.meta.ref_id, &d.meta.ref_account, &d.meta.ref_mailbox) {
+            (Some(id), Some(a), Some(m)) => Some(MsgRef { id: *id, account: a.clone(), mailbox: m.clone() }),
+            _ => None,
+        },
+        from: String::new(),
+        to: vec![],
+        cc: vec![],
+        bcc: vec![],
+        subject: String::new(),
+        body: String::new(),
+        attachments: vec![],
+        visible: false,
+    };
+    if o.reference.is_none() && !matches!(o.kind, OutKind::New) {
+        o.kind = OutKind::New;
+    }
+    for line in head.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let v = v.trim();
+        match k.trim().to_ascii_lowercase().as_str() {
+            "from" => o.from = v.to_string(),
+            "to" => o.to = parse_list(v),
+            "cc" => o.cc = parse_list(v),
+            "bcc" => o.bcc = parse_list(v),
+            "subject" => o.subject = v.to_string(),
+            "attach" | "attachment" | "attachments" => {
+                for f in v.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+                    let p = expand(f);
+                    if !p.exists() {
+                        bail!("attachment not found: {}", p.display());
+                    }
+                    o.attachments.push(p);
+                }
+            }
+            _ => {}
+        }
+    }
+    o.body = body.trim_matches('\n').to_string();
+    if o.to.is_empty() && o.cc.is_empty() && o.bcc.is_empty() {
+        bail!("no recipients");
+    }
+    Ok(o)
+}
+
+pub fn unchanged(d: &Draft) -> bool {
+    std::fs::read_to_string(&d.path).map(|s| s == d.original).unwrap_or(false)
+}
