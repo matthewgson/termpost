@@ -164,8 +164,15 @@ pub fn write_draft(t: Template) -> Result<Draft> {
     Ok(Draft { path, meta: t.meta, cursor_line, original: s })
 }
 
+/// A draft file's text with plain `\n` line ends. Neovim's mail ftplugin
+/// saves `.eml` files with CRLF (RFC 5322), which would otherwise hide the
+/// blank line between the headers and the body.
+pub fn read_text(path: &Path) -> std::io::Result<String> {
+    std::fs::read_to_string(path).map(|s| if s.contains('\r') { s.replace("\r\n", "\n") } else { s })
+}
+
 pub fn load_draft(path: &Path) -> Result<Draft> {
-    let original = std::fs::read_to_string(path)?;
+    let original = read_text(path)?;
     let meta = std::fs::read_to_string(path.with_extension("json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -185,7 +192,7 @@ pub fn list_drafts() -> Vec<(PathBuf, String, String)> {
                 .map(|e| e.path())
                 .filter(|p| p.extension().map(|x| x == "eml").unwrap_or(false))
                 .map(|p| {
-                    let s = std::fs::read_to_string(&p).unwrap_or_default();
+                    let s = read_text(&p).unwrap_or_default();
                     let get = |k: &str| {
                         s.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string())).unwrap_or_default()
                     };
@@ -210,7 +217,7 @@ pub fn expand(p: &str) -> PathBuf {
 
 /// Parse an edited draft into something Mail.app can send.
 pub fn parse_draft(d: &Draft) -> Result<Outgoing> {
-    let s = std::fs::read_to_string(&d.path)?;
+    let s = read_text(&d.path)?;
     let (head, body) = match s.find("\n\n") {
         Some(i) => (&s[..i], &s[i + 2..]),
         None => (s.as_str(), ""),
@@ -287,5 +294,5 @@ fn find_line(text: &str, line: &str) -> Option<usize> {
 }
 
 pub fn unchanged(d: &Draft) -> bool {
-    std::fs::read_to_string(&d.path).map(|s| s == d.original).unwrap_or(false)
+    read_text(&d.path).map(|s| s == d.original).unwrap_or(false)
 }

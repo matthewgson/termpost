@@ -6,6 +6,9 @@ use rusqlite::{Connection, OpenFlags, params_from_iter};
 use std::{collections::HashMap, path::PathBuf};
 
 pub fn mail_root() -> PathBuf {
+    if let Some(d) = crate::demo::mail_root() {
+        return d;
+    }
     dirs::home_dir().unwrap_or_default().join("Library/Mail/V10")
 }
 
@@ -311,16 +314,46 @@ pub fn conversation(c: &Connection, conv: i64, trash: &[i64]) -> Result<Vec<MsgR
     sql.push_str(" ORDER BY m.date_received DESC LIMIT 200");
     let mut st = c.prepare_cached(&sql)?;
     let rows = st.query_map(params_from_iter(vals.iter()), map_row)?;
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    // One card per message: Mail keeps several rows for the same Message-ID
+    // (Gmail Inbox + All Mail, Sent + Inbox for mail to yourself). The card
+    // is unread if any copy is.
+    let mut seen: HashMap<i64, usize> = HashMap::new();
+    let mut out: Vec<MsgRow> = Vec::new();
     for r in rows {
         let r = r?;
-        if r.message_id != 0 && !seen.insert(r.message_id) {
-            continue;
+        if r.message_id != 0 {
+            if let Some(&i) = seen.get(&r.message_id) {
+                out[i].read &= r.read;
+                out[i].thread_unread = !out[i].read;
+                continue;
+            }
+            seen.insert(r.message_id, out.len());
         }
         out.push(r);
     }
     Ok(out)
+}
+
+/// Every unread message of a conversation, duplicates included.
+pub fn unread_in_conversation(c: &Connection, conv: i64) -> Vec<MsgRow> {
+    let sql = format!("{ROW_SELECT} WHERE m.deleted = 0 AND m.read = 0 AND m.conversation_id = ? LIMIT 500");
+    let Ok(mut st) = c.prepare_cached(&sql) else { return vec![] };
+    st.query_map([conv], map_row).map(|it| it.flatten().collect()).unwrap_or_default()
+}
+
+/// Unread copies of the same message (same Message-ID) in other mailboxes.
+pub fn unread_copies(c: &Connection, message_id: i64) -> Vec<MsgRow> {
+    copies(c, message_id).into_iter().filter(|r| !r.read).collect()
+}
+
+/// Every copy of a message (same Message-ID), in any mailbox.
+pub fn copies(c: &Connection, message_id: i64) -> Vec<MsgRow> {
+    if message_id == 0 {
+        return vec![];
+    }
+    let sql = format!("{ROW_SELECT} WHERE m.deleted = 0 AND m.message_id = ? LIMIT 50");
+    let Ok(mut st) = c.prepare_cached(&sql) else { return vec![] };
+    st.query_map([message_id], map_row).map(|it| it.flatten().collect()).unwrap_or_default()
 }
 
 pub fn load_row(c: &Connection, id: i64) -> Result<MsgRow> {

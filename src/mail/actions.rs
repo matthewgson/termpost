@@ -91,6 +91,9 @@ fn script(params: &impl Serialize, body: &str) -> String {
 }
 
 pub fn list_accounts() -> Result<Vec<Account>> {
+    if crate::demo::active() {
+        return Ok(crate::demo::accounts());
+    }
     let out = run_jxa(
         r#"const M = Application("Mail");
 JSON.stringify(M.accounts().map(a => ({id: a.id(), name: a.name(), full_name: a.fullName(), emails: a.emailAddresses()})));"#,
@@ -126,6 +129,9 @@ pub fn accounts() -> Result<Vec<Account>> {
 
 /// Mail.app's signatures (plain text), cached for a day.
 pub fn mail_signatures() -> Vec<String> {
+    if crate::demo::active() {
+        return vec![];
+    }
     let p = crate::config::cache_dir().join("signatures.json");
     let fresh = std::fs::metadata(&p)
         .and_then(|m| m.modified())
@@ -147,22 +153,37 @@ pub fn mail_signatures() -> Vec<String> {
 }
 
 pub fn set_read(refs: &[MsgRef], read: bool) -> Result<String> {
+    if crate::demo::active() {
+        return crate::demo::set_field(refs, "read", read);
+    }
     run_jxa(&script(&(refs, read), "String(each(P[0], m => { m.readStatus = P[1]; }));"))
 }
 
 pub fn set_flag(refs: &[MsgRef], flagged: bool) -> Result<String> {
+    if crate::demo::active() {
+        return crate::demo::set_field(refs, "flagged", flagged);
+    }
     run_jxa(&script(&(refs, flagged), "String(each(P[0], m => { m.flaggedStatus = P[1]; }));"))
 }
 
 pub fn delete(refs: &[MsgRef]) -> Result<String> {
+    if crate::demo::active() {
+        return crate::demo::delete(refs);
+    }
     run_jxa(&script(&refs, "String(each(P, m => M.delete(m)));"))
 }
 
 pub fn move_to(refs: &[MsgRef], account: &str, path: &str) -> Result<String> {
+    if crate::demo::active() {
+        return crate::demo::move_to(refs, account, path);
+    }
     run_jxa(&script(&(refs, account, path), "const dest = box(P[1], P[2]); String(each(P[0], m => M.move(m, {to: dest})));"))
 }
 
 pub fn check_mail() -> Result<String> {
+    if crate::demo::active() {
+        return Ok("ok".into());
+    }
     run_jxa("Application('Mail').checkForNewMail(); 'ok'")
 }
 
@@ -232,7 +253,18 @@ function discardWindow(win) {
   for (let i = 0; i < 20; i++) { try { if (win.sheets.length > 0) { win.sheets[0].buttons[1].click(); return; } } catch (e) {} delay(0.1); }
 }
 function nativeInsert(o, text, files, stayInMail) {
-  const [win, body] = composeWindow(o.subject() || "New Message");
+  // System Events finds windows by title, every time it touches them. Give
+  // this window a unique title while we work in it, so a same-titled window
+  // (the draft open in Mail, an earlier reply) can never receive the paste.
+  const real = o.subject();
+  const tag = "termpost-" + Math.random().toString(36).slice(2, 10);
+  o.subject = tag;
+  try { pasteInto(o, tag, text, files, stayInMail); }
+  finally { try { o.subject = real; } catch (e) {} }
+  if (o.subject() !== real) throw new Error("NATIVE_FAILED: couldn't restore the subject");
+}
+function pasteInto(o, tag, text, files, stayInMail) {
+  const [win, body] = composeWindow(tag);
   const before = norm(texts(body, 400)).slice(0, 120);
   const pb = $.NSPasteboard.generalPasteboard;
   const saved = savePB(pb);
@@ -266,7 +298,20 @@ function nativeInsert(o, text, files, stayInMail) {
 }
 "#;
 
+impl Outgoing {
+    /// Nothing written above the quote and nothing attached.
+    pub fn is_blank(&self) -> bool {
+        self.body.trim().is_empty() && self.attachments.is_empty() && !matches!(self.kind, OutKind::Forward)
+    }
+}
+
 pub fn send(o: &Outgoing, native: bool) -> Result<String> {
+    if o.is_blank() && !o.visible {
+        anyhow::bail!("the message has no text (nothing above the quote) — not sent");
+    }
+    if crate::demo::active() {
+        return if o.visible { Ok("opened".into()) } else { crate::demo::send(o) };
+    }
     let body = r#"
 const full = P.quoted ? P.body + "\n\n" + P.quoted : P.body;
 const win = P.native || P.visible;
@@ -322,6 +367,9 @@ result
 
 /// Open a message in Mail.app via its message: URL.
 pub fn open_in_mail(message_id_header: &str) -> Result<()> {
+    if crate::demo::active() {
+        return Ok(());
+    }
     let id = message_id_header.trim().trim_start_matches('<').trim_end_matches('>');
     let enc: String = id
         .bytes()

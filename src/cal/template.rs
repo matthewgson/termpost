@@ -139,7 +139,7 @@ fn parse_alarms(s: &str) -> Vec<i64> {
 
 /// Returns the EventKit field map for create/update.
 pub fn parse(d: &EventDraft, calendars: &[Calendar]) -> Result<Value> {
-    parse_str(&std::fs::read_to_string(&d.path)?, calendars)
+    parse_str(&crate::mail::compose::read_text(&d.path)?, calendars)
 }
 
 /// Same as [`parse`], from the template text itself (used by the CLI).
@@ -190,5 +190,5 @@ pub fn parse_str(s: &str, calendars: &[Calendar]) -> Result<Value> {
 }
 
 pub fn unchanged(d: &EventDraft) -> bool {
-    std::fs::read_to_string(&d.path).map(|s| s == d.original).unwrap_or(false)
+    crate::mail::compose::read_text(&d.path).map(|s| s == d.original).unwrap_or(false)
 }

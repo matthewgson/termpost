@@ -3,6 +3,10 @@
 A fast, vim-flavoured terminal client for **Apple Mail** and **Apple
 Calendar** on macOS, with a JSON command line that AI agents can use.
 
+![Reading mail in termpost: moving through the inbox, opening a conversation, unfolding quotes, flagging and archiving](docs/media/mail.gif)
+
+<sub>All recordings use `termpost demo`, a sandbox with made-up mail and events (see [Try it](#try-it-without-your-mail)).</sub>
+
 Mail.app and Calendar.app keep running in the background and handle your
 accounts, sign-in and sync. termpost reads their local data directly and
 asks Mail.app to perform actions. So any account Mail.app can use works
@@ -27,8 +31,38 @@ third-party mail clients. termpost never sees a password or an OAuth token.
 * **Undo send**: a sent message waits as long as Mail's "Undo send delay"
   setting. Press `u`, or run `termpost cancel ID`, to take it back.
 * **23 colour schemes**, previewed live as you browse them.
-* **Fast**: about 15 ms to start and under 1 ms per keypress. Searching all
-  of a 28k-message mailbox takes about 4 ms.
+* **Fast**: about 5 ms to the first frame and a third of a millisecond per
+  keypress. Searching all of a 28k-message mailbox takes about 4 ms. See
+  [Speed](#speed).
+
+## See it in action
+
+**Reply in your editor, with undo send.** `r` opens the reply in Neovim (or
+your `$EDITOR`). After `:wq`, `y` sends it. The message waits out Mail's undo
+delay, and `u` takes it back.
+
+![Replying: the draft opens in Neovim, y sends, the statusline counts down, and the reply joins the conversation](docs/media/reply.gif)
+
+**Search.** `/` filters the list as you type. `<Space>/` searches every
+account and folder at once.
+
+![Filtering the inbox, then searching all mail for an itinerary](docs/media/search.gif)
+
+**Calendar.** Day, Week, Month, Year and Agenda views, event details, and new
+events written as a short text file.
+
+![Switching calendar views, opening an event's details, and creating an event in Neovim](docs/media/calendar.gif)
+
+**Split view and themes.** Mail and calendar side by side. `<C-h>`/`<C-l>`
+move between panes, and the focused pane is drawn in the accent colour.
+`<Space>t` previews 23 colour schemes as you scroll.
+
+![Split view with mail and calendar, moving focus between panes, then previewing themes](docs/media/split.gif)
+
+**For scripts and AI agents.** Every command prints JSON. Sends from the
+command line wait in the same outbox, so you can cancel an agent's message.
+
+![Listing unread mail as JSON, reading a message, sending a reply and cancelling it, listing events](docs/media/agent.gif)
 
 ## Install
 
@@ -60,6 +94,18 @@ termpost cal      # calendar only
 termpost split    # force split view
 termpost herdr    # mail here, calendar in a new herdr pane on the right
 ```
+
+### Try it without your mail
+
+```sh
+termpost demo          # or: termpost demo mail | cal | split
+```
+
+`termpost demo` builds a sandbox in your temp folder with made-up mail,
+conversations, drafts and calendar events, and runs termpost on it. It doesn't
+read Mail.app or Calendar.app and needs no permissions. Sending, archiving and
+new events work inside the sandbox. CLI commands work too:
+`termpost demo list --unread`.
 
 Inside the app, `?` shows every key and `<Space>` opens the leader menu.
 `gt` cycles the Mail, Calendar and Split tabs, and `<C-h>`/`<C-l>` move
@@ -184,6 +230,36 @@ Sends from the command line go through the same outbox and the same undo
 delay as the TUI, so you can cancel an agent's message before it leaves.
 `termpost --help` has the full reference, and [AGENTS.md](AGENTS.md) (also
 printed by `termpost agent-guide`) is a short guide written for agents.
+
+## Speed
+
+termpost reads Mail's local database instead of asking Mail.app for each
+message, so it doesn't wait on the app.
+
+**Using the app.** Measured with `termpost bench` on a 28,003-message mailbox:
+
+| | termpost |
+|---|---|
+| Start-up, to the first frame | 5 ms |
+| Keypress, including the redraw | 0.33 ms |
+| Search all mailboxes | 4 ms |
+| Open a conversation | 42 ms |
+| Calendar: this week's events on screen | 130 ms |
+
+**Scripts and AI agents.** Without termpost, a script has to ask Mail.app
+through AppleScript or JavaScript for Automation. Each termpost command below
+is a new process, start-up included.
+
+| Task | termpost | Mail.app scripting | Faster |
+|---|---|---|---|
+| List the unread messages in the inbox | 13 ms | 4.0 s | ~300× |
+| Read the newest message | 9 ms | 127 ms | ~14× |
+| Find “meeting” in subjects (termpost: all mailboxes; Mail: inbox only) | 12 ms | gave up after 120 s | > 10,000× |
+
+Medians on an Apple M2 Max with macOS 26. Mail.app's search box is much
+faster than its scripting interface; the second table is about what scripts
+can use. Run [`demo/bench.py`](demo/bench.py) to measure on your Mac.
+`--launch` adds how long Mail.app and Calendar.app take to open.
 
 ## Config
 

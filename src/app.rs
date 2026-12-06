@@ -234,6 +234,10 @@ pub struct MailState {
     pub reader: Option<Reader>,
     pub show_sidebar: bool,
     pub sel_since: Instant,
+    /// The selection (by its `sel_since`) that was already auto-marked read:
+    /// each selection is marked once, so `u` (mark unread) sticks while you
+    /// keep looking at the message.
+    pub auto_read_for: Option<Instant>,
     pub bodies: HashMap<i64, Option<Parsed>>,
     pub loading: HashSet<i64>,
     pub pending_removed: HashMap<i64, Instant>,
@@ -424,6 +428,7 @@ impl App {
             reader: None,
             show_sidebar: true,
             sel_since: Instant::now(),
+            auto_read_for: None,
             bodies: HashMap::new(),
             loading: HashSet::new(),
             pending_removed: HashMap::new(),
@@ -792,6 +797,14 @@ impl App {
                     apply(r);
                 }
             }
+            // The list row stands for the whole conversation: its dot follows
+            // every message in it, not just the one it shows.
+            if let Some(conv) = rd.rows.first().map(|r| r.conversation).filter(|c| *c != 0) {
+                let any_unread = rd.rows.iter().any(|r| !r.read);
+                for r in m.rows.iter_mut().filter(|r| r.conversation == conv) {
+                    r.thread_unread = any_unread || !r.read;
+                }
+            }
         }
         self.dirty = true;
     }
@@ -802,9 +815,17 @@ impl App {
         if !self.ensure_accounts() {
             return;
         }
-        let rows = self.target_rows(true);
+        let mut rows = self.target_rows(true);
         if rows.is_empty() {
             return;
+        }
+        // Mail may keep several copies of a message (Gmail Inbox + All Mail,
+        // Sent + Inbox): read state is shown from all of them, so set them all.
+        if let Some(m) = self.mail.as_ref() {
+            let extra: Vec<MsgRow> = rows.iter().flat_map(|r| db::copies(&m.conn, r.message_id)).collect();
+            let mut seen = HashSet::new();
+            rows.extend(extra);
+            rows.retain(|r| seen.insert(r.id));
         }
         let make_read = rows.iter().any(|r| !r.read);
         self.mark_read(&rows, make_read);
@@ -1827,22 +1848,37 @@ impl App {
                 }
             }
         }
-        // mark read after the selection rests
+        // mark read after the selection rests (once per selection, so `u`
+        // — mark unread — sticks while you keep looking at the message)
         let delay = self.cfg.mark_read_delay_ms;
-        if delay >= 0 && self.layout != Layout::Cal && self.interacted {
-            let target = self.mail.as_ref().and_then(|m| {
-                let visible = self.rects.reader.width > 0 || self.focus == Focus::Reader;
-                if !visible || now.duration_since(m.sel_since) < Duration::from_millis(delay as u64) {
+        let accounts_ready = !self.mail.as_ref().map(|m| m.accounts.is_empty()).unwrap_or(true);
+        if delay >= 0 && self.layout != Layout::Cal && self.interacted && accounts_ready {
+            let visible = self.rects.reader.width > 0 || self.focus == Focus::Reader;
+            let target = self.mail.as_mut().and_then(|m| {
+                if !visible || now.duration_since(m.sel_since) < Duration::from_millis(delay as u64) || m.auto_read_for == Some(m.sel_since) {
                     return None;
                 }
                 let r = m.reader.as_ref()?;
-                let row = r.rows.get(r.focus)?;
-                (!row.read && m.bodies.contains_key(&row.id)).then(|| row.clone())
-            });
-            if let Some(row) = target {
-                if !self.mail.as_ref().map(|m| m.accounts.is_empty()).unwrap_or(true) {
-                    self.mark_read(&[row], true);
+                let shown = r.rows.get(r.focus)?;
+                if !m.bodies.contains_key(&shown.id) {
+                    return None;
                 }
+                m.auto_read_for = Some(m.sel_since);
+                // Like Apple Mail: viewing a conversation marks all of it read,
+                // not just the message the list row stands for. Straight from
+                // the database, because the reader shows one copy of each
+                // message while Mail may keep an unread duplicate elsewhere.
+                let mut unread: Vec<MsgRow> = match shown.conversation {
+                    0 => r.rows.iter().flat_map(|x| db::unread_copies(&m.conn, x.message_id)).collect(),
+                    conv => db::unread_in_conversation(&m.conn, conv),
+                };
+                unread.extend(r.rows.iter().filter(|x| !x.read).cloned());
+                let mut seen = HashSet::new();
+                unread.retain(|x| seen.insert(x.id));
+                (!unread.is_empty()).then_some(unread)
+            });
+            if let Some(rows) = target {
+                self.mark_read(&rows, true);
             }
         }
         if self.cal.refresh_due.map(|t| now >= t).unwrap_or(false) {
@@ -2570,7 +2606,7 @@ impl App {
                     "y" | "s" => self.send_draft(d, false),
                     "e" => {
                         let mut d = d;
-                        d.original = std::fs::read_to_string(&d.path).unwrap_or_default();
+                        d.original = compose::read_text(&d.path).unwrap_or_default();
                         self.editor_job = Some(EditorJob::Mail(d));
                     }
                     "m" => self.send_draft(d, true),

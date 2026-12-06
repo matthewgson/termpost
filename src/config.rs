@@ -85,6 +85,9 @@ impl Default for Config {
 
 impl Config {
     pub fn path() -> PathBuf {
+        if let Some(d) = crate::demo::dir() {
+            return d.join("config/config.toml");
+        }
         dirs::home_dir().unwrap_or_default().join(".config/termpost/config.toml")
     }
 
@@ -156,12 +159,18 @@ pub fn migrate_old_name() {
 }
 
 pub fn data_dir() -> PathBuf {
+    if let Some(d) = crate::demo::dir() {
+        return d.join("data");
+    }
     let d = dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("termpost");
     let _ = std::fs::create_dir_all(&d);
     d
 }
 
 pub fn cache_dir() -> PathBuf {
+    if let Some(d) = crate::demo::dir() {
+        return d.join("cache");
+    }
     let d = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("termpost");
     let _ = std::fs::create_dir_all(&d);
     d

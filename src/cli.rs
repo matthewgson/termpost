@@ -423,7 +423,7 @@ fn compose_cmd(rest: &[String], cfg: &Config, send: bool) -> Result<Value> {
     };
     if let Some(f) = a.get("file") {
         // A complete draft from the caller replaces the text (meta kept).
-        let text = std::fs::read_to_string(compose::expand(f)).with_context(|| format!("reading {f}"))?;
+        let text = compose::read_text(&compose::expand(f)).with_context(|| format!("reading {f}"))?;
         std::fs::write(&draft.path, &text)?;
         draft.original = text;
     }
@@ -439,7 +439,7 @@ fn build_draft(a: &Args, cfg: &Config) -> Result<compose::Draft> {
             Some(s)
         }
         (Some(b), _) => Some(b.replace("\\n", "\n")),
-        (None, Some(p)) => Some(std::fs::read_to_string(compose::expand(p)).with_context(|| format!("reading {p}"))?),
+        (None, Some(p)) => Some(compose::read_text(&compose::expand(p)).with_context(|| format!("reading {p}"))?),
         (None, None) => None,
     };
     let reference = [("reply", "reply"), ("reply-all", "replyall"), ("forward", "forward")]

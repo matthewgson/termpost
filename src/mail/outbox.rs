@@ -96,6 +96,9 @@ fn new_id() -> String {
 /// Queue a message to go out at `due` (unix time) and start its deliverer.
 pub fn enqueue(mut out: Outgoing, draft: Option<PathBuf>, due: i64, source: &str) -> Result<Queued> {
     out.visible = false;
+    if out.is_blank() {
+        bail!("the message has no text (nothing above the quote) — not sent");
+    }
     let mut id = new_id();
     while file(&id, "json").exists() {
         id = new_id();

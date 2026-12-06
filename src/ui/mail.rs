@@ -35,7 +35,8 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         sidebar(buf, app, r);
         x += side_w;
         w -= side_w;
-        vline(buf, x, area.y, area.height, Style::default().fg(t.border).bg(if t.transparent { t.bg } else { t.bg_dark }).bg(t.bg));
+        let on = matches!(app.focus, Focus::Sidebar | Focus::List);
+        vline(buf, x, area.y, area.height, Style::default().fg(if on { t.accent } else { t.border }).bg(t.bg));
         x += 1;
         w -= 1;
     } else if app.focus == Focus::Sidebar {
@@ -47,7 +48,8 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         let lr = Rect { x, y: area.y, width: list_w, height: area.height };
         app.rects.list = lr;
         list(buf, app, lr);
-        vline(buf, x + list_w, area.y, area.height, Style::default().fg(t.border));
+        let on = matches!(app.focus, Focus::List | Focus::Reader);
+        vline(buf, x + list_w, area.y, area.height, Style::default().fg(if on { t.accent } else { t.border }));
         let rr = Rect { x: x + list_w + 1, y: area.y, width: w - list_w - 1, height: area.height };
         app.rects.reader = rr;
         reader(buf, app, rr);
@@ -66,6 +68,12 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+/// Selection background in the focused pane: the accent mixed into the
+/// background (Apple Mail's blue selection); other panes keep the neutral one.
+fn sel_bg(t: &Theme) -> ratatui::style::Color {
+    blend(t.accent, t.bg, 0.28)
+}
+
 fn sidebar(buf: &mut Buffer, app: &mut App, r: Rect) {
     let t = app.theme.clone();
     fill(buf, r, t.side());
@@ -80,12 +88,12 @@ fn sidebar(buf: &mut Buffer, app: &mut App, r: Rect) {
         let y = r.y + row as u16;
         match &it.kind {
             SideKind::Header => {
-                put(buf, r.x + 1, y, &it.label, r.width as usize - 2, Style::default().fg(t.comment).add_modifier(Modifier::BOLD));
+                put(buf, r.x + 1, y, &it.label, r.width as usize - 2, Style::default().fg(if focused { t.accent } else { t.comment }).add_modifier(Modifier::BOLD));
             }
             SideKind::Scope(sc) => {
                 let current = *sc == m.scope;
                 let sel = i == m.side_sel && focused;
-                let st = if sel { t.side().bg(t.bg_hl) } else { t.side() };
+                let st = if sel { t.side().bg(sel_bg(&t)) } else { t.side() };
                 fill(buf, Rect { x: r.x, y, width: r.width, height: 1 }, st);
                 if sel {
                     put(buf, r.x, y, "▌", 1, st.fg(t.accent));
@@ -123,7 +131,7 @@ fn list(buf: &mut Buffer, app: &mut App, r: Rect) {
 
     // header
     let hdr = Rect { x: r.x, y: r.y, width: r.width, height: 1 };
-    put(buf, r.x + 1, r.y, &title, r.width as usize - 2, Style::default().fg(t.fg).add_modifier(Modifier::BOLD));
+    put(buf, r.x + 1, r.y, &title, r.width as usize - 2, Style::default().fg(if focused { t.accent } else { t.fg }).add_modifier(Modifier::BOLD));
     if !m.filter.is_empty() {
         let s = format!(" /{} ", m.filter);
         let sw = width(&s) as u16;
@@ -152,7 +160,7 @@ fn list(buf: &mut Buffer, app: &mut App, r: Rect) {
         let y = r.y + 1 + ((k - m.offset) * rh) as u16;
         let sel = k == m.sel;
         let unread = row.thread_unread;
-        let base = if sel { Style::default().bg(t.bg_hl) } else { Style::default() };
+        let base = if sel { Style::default().bg(if focused { sel_bg(&t) } else { t.bg_hl }) } else { Style::default() };
         let rows_h = if compact { 1 } else { 3 };
         fill(buf, Rect { x: r.x, y, width: r.width, height: rows_h.min((r.y + r.height - y) as u16) }, base);
         if sel {
@@ -300,7 +308,7 @@ fn reader(buf: &mut Buffer, app: &mut App, r: Rect) {
     let subject = rd.rows.first().map(|x| x.subject.clone()).unwrap_or_default();
     lines.push(Line::from(""));
     for chunk in util::wrap(if subject.is_empty() { "(No Subject)" } else { &subject }, inner_w) {
-        lines.push(Line::from(Span::styled(chunk, Style::default().fg(t.fg).add_modifier(Modifier::BOLD))));
+        lines.push(Line::from(Span::styled(chunk, Style::default().fg(if focused { t.accent } else { t.fg }).add_modifier(Modifier::BOLD))));
     }
     if rd.rows.len() > 1 {
         lines.push(Line::from(Span::styled(format!("{} messages", rd.rows.len()), t.dim())));
@@ -439,7 +447,7 @@ fn reader(buf: &mut Buffer, app: &mut App, r: Rect) {
     for (i, line) in lines.iter().enumerate().skip(scroll).take(r.height as usize) {
         let y = r.y + (i - scroll) as u16;
         buf.set_line(r.x + pad, y, line, inner_w as u16);
-        let in_focus = card_ranges.iter().any(|(s, e, f)| *f && i >= *s && i < *e) && many;
+        let in_focus = card_ranges.iter().any(|(s, e, f)| *f && i >= *s && i < *e) && (many || focused);
         if in_focus {
             put(buf, r.x, y, "▎", 1, Style::default().fg(if focused { t.accent } else { t.border }));
         }

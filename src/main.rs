@@ -2,6 +2,7 @@ mod app;
 mod cal;
 mod cli;
 mod config;
+mod demo;
 mod mail;
 mod theme;
 mod ui;
@@ -31,11 +32,23 @@ USAGE:
     termpost cal        calendar only
     termpost split      mail | calendar side by side
     termpost herdr      mail here, calendar in a new herdr pane to the right
+    termpost demo       try it on made-up mail and events (no permissions needed)
 
 Press ? inside the app for keymaps. Config: ~/.config/termpost/config.toml";
 
 fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("demo") {
+        // `termpost demo [mail|cal|split|<command>…]`: same app, made-up data.
+        let d = demo::enter()?;
+        args.remove(1);
+        if args.len() == 1 {
+            eprintln!("termpost demo: sandbox in {}", d.display());
+        }
+    }
+    if args.get(1).map(String::as_str) == Some("__demo-cal") {
+        return demo::cal_helper();
+    }
     let arg = args.get(1).cloned().unwrap_or_default();
     config::migrate_old_name();
     let (cfg, cfg_err) = Config::load();

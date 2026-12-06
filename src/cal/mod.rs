@@ -119,8 +119,10 @@ fn helper_path() -> Result<PathBuf> {
 
 impl CalClient {
     pub fn spawn(tx: Sender<AppMsg>) -> Result<CalClient> {
-        let path = helper_path()?;
+        let demo = crate::demo::active();
+        let path = if demo { std::env::current_exe()? } else { helper_path()? };
         let mut child = Command::new(&path)
+            .args(if demo { &["__demo-cal"][..] } else { &[][..] })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
