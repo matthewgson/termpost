@@ -7,6 +7,11 @@ Calendar** on macOS, with a JSON command line that AI agents can use.
 
 <sub>All recordings use `termpost demo`, a sandbox with made-up mail and events (see [Try it](#try-it-without-your-mail)).</sub>
 
+```sh
+curl -fsSL https://raw.githubusercontent.com/matthewgson/termpost/main/install.sh | sh
+termpost demo   # look around with made-up mail first
+```
+
 Mail.app and Calendar.app keep running in the background and handle your
 accounts, sign-in and sync. termpost reads their local data directly and
 asks Mail.app to perform actions. So any account Mail.app can use works
@@ -67,13 +72,18 @@ command line wait in the same outbox, so you can cancel an agent's message.
 ## Install
 
 ```sh
-git clone https://github.com/matthewgson/termpost
-cd termpost
-cargo install --path .
+curl -fsSL https://raw.githubusercontent.com/matthewgson/termpost/main/install.sh | sh
 ```
 
-Requirements: macOS 14+, the Xcode command line tools (`swiftc`), Rust 1.98+,
-and Mail.app set up with your accounts.
+On Apple Silicon this downloads the latest release into `~/.local/bin`
+(set `TERMPOST_DIR` to put it elsewhere). On Intel Macs it builds from
+source, which needs Rust and the Xcode command line tools. Run the same line
+again to update.
+
+Or build it yourself with `cargo install --git https://github.com/matthewgson/termpost`
+(macOS 14+, Rust 1.98+, Xcode command line tools for `swiftc`).
+
+Either way you need macOS 14+ and Mail.app set up with your accounts.
 
 On first run, macOS asks for some permissions:
 
