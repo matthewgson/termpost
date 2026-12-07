@@ -1,6 +1,6 @@
 [package]
 name = "termpost"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "A fast, vim-flavoured terminal client for Apple Mail and Apple Calendar on macOS"
 license = "MIT"
