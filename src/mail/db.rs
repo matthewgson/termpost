@@ -303,13 +303,16 @@ pub fn thread(rows: Vec<MsgRow>) -> Vec<MsgRow> {
     out
 }
 
-/// All messages in a conversation (any mailbox), newest first, de-duplicated.
-pub fn conversation(c: &Connection, conv: i64, trash: &[i64]) -> Result<Vec<MsgRow>> {
+/// All messages in a conversation, newest first, de-duplicated. Messages in
+/// the `hide` mailboxes (Trash, Junk, Drafts) are left out, except `keep`
+/// (the message that was opened), so a thread shows what was actually sent.
+pub fn conversation(c: &Connection, conv: i64, hide: &[i64], keep: i64) -> Result<Vec<MsgRow>> {
     let mut sql = format!("{ROW_SELECT} WHERE m.deleted = 0 AND m.conversation_id = ?");
     let mut vals: Vec<rusqlite::types::Value> = vec![conv.into()];
-    if !trash.is_empty() {
-        sql.push_str(&format!(" AND m.mailbox NOT IN ({})", qmarks(trash.len())));
-        vals.extend(trash.iter().map(|x| rusqlite::types::Value::from(*x)));
+    if !hide.is_empty() {
+        sql.push_str(&format!(" AND (m.mailbox NOT IN ({}) OR m.ROWID = ?)", qmarks(hide.len())));
+        vals.extend(hide.iter().map(|x| rusqlite::types::Value::from(*x)));
+        vals.push(keep.into());
     }
     sql.push_str(" ORDER BY m.date_received DESC LIMIT 200");
     let mut st = c.prepare_cached(&sql)?;

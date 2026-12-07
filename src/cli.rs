@@ -228,8 +228,9 @@ impl MailDb {
         }
         self.accounts.iter().find(|a| a.id == uuid).map(|a| a.name.clone()).unwrap_or_else(|| uuid.to_string())
     }
+    /// Mailboxes left out of `read --thread` (Trash, Junk, Drafts).
     fn trash(&self) -> Vec<i64> {
-        self.boxes.iter().filter(|b| matches!(b.role, Role::Trash | Role::Junk)).map(|b| b.id).collect()
+        self.boxes.iter().filter(|b| matches!(b.role, Role::Trash | Role::Junk | Role::Drafts)).map(|b| b.id).collect()
     }
     fn row(&self, id: &str) -> Result<MsgRow> {
         let id: i64 = id.parse().map_err(|_| anyhow!("message ID must be a number"))?;
@@ -363,7 +364,7 @@ fn read(rest: &[String]) -> Result<Value> {
     let m = MailDb::open()?;
     let row = m.row(id)?;
     if a.flag("thread") && row.conversation != 0 {
-        let mut rows = db::conversation(&m.conn, row.conversation, &m.trash())?;
+        let mut rows = db::conversation(&m.conn, row.conversation, &m.trash(), row.id)?;
         rows.reverse(); // oldest first, like reading a thread
         return Ok(json!(rows.iter().map(|r| message_json(&m, r)).collect::<Vec<_>>()));
     }

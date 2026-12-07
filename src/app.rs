@@ -668,7 +668,7 @@ impl App {
         }
         let Some(row) = m.rows.get(m.sel) else { return vec![] };
         if whole_thread && m.threads && row.thread_count > 1 {
-            if let Ok(conv) = db::conversation(&m.conn, row.conversation, &self.trash_ids()) {
+            if let Ok(conv) = db::conversation(&m.conn, row.conversation, &self.trash_ids(), row.id) {
                 // Only the conversation members that live in the current scope.
                 let (w, args) = db::scope_sql(&m.scope, &m.boxes);
                 let sql = format!("SELECT m.ROWID FROM messages m WHERE m.conversation_id = ? AND m.deleted = 0 AND {w}");
@@ -688,10 +688,11 @@ impl App {
         vec![row.clone()]
     }
 
+    /// Mailboxes whose messages are left out of a conversation view.
     fn trash_ids(&self) -> Vec<i64> {
         self.mail
             .as_ref()
-            .map(|m| m.boxes.iter().filter(|b| matches!(b.role, Role::Trash | Role::Junk)).map(|b| b.id).collect())
+            .map(|m| m.boxes.iter().filter(|b| matches!(b.role, Role::Trash | Role::Junk | Role::Drafts)).map(|b| b.id).collect())
             .unwrap_or_default()
     }
 
@@ -1083,7 +1084,7 @@ impl App {
             return;
         };
         let mut rows = if m.threads && row.conversation != 0 {
-            db::conversation(&m.conn, row.conversation, &trash).unwrap_or_default()
+            db::conversation(&m.conn, row.conversation, &trash, row.id).unwrap_or_default()
         } else {
             vec![]
         };
@@ -1819,10 +1820,12 @@ impl App {
                     let conv_len = m.reader.as_ref().map(|r| r.rows.len()).unwrap_or(0);
                     let trash = self.trash_ids();
                     let m = self.mail.as_mut().unwrap();
+                    // a draft the reader was opened on stays in view
+                    let opened = m.reader.as_ref().and_then(|r| r.rows.iter().find(|x| trash.contains(&x.mailbox))).map(|x| x.id).unwrap_or(0);
                     if let Some(r) = m.reader.as_ref() {
                         let conv = r.rows.first().map(|x| x.conversation).unwrap_or(0);
                         if conv != 0 {
-                            if let Ok(rows) = db::conversation(&m.conn, conv, &trash) {
+                            if let Ok(rows) = db::conversation(&m.conn, conv, &trash, opened) {
                                 if rows.len() != conv_len {
                                     let r = m.reader.as_mut().unwrap();
                                     r.rows = rows.clone();
