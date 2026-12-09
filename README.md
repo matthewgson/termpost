@@ -3,7 +3,7 @@
 A fast, vim-flavoured terminal client for **Apple Mail** and **Apple
 Calendar** on macOS, with a JSON command line that AI agents can use.
 
-![Reading mail in termpost: moving through the inbox, opening a conversation, unfolding quotes, flagging and archiving](docs/media/mail.gif)
+![Reading mail in termpost: moving through the inbox, opening a conversation, unfolding quotes, flagging, archiving and deleting, and undoing both with u](docs/media/mail.gif)
 
 <sub>All recordings use `termpost demo`, a sandbox with made-up mail and events (see [Try it](#try-it-without-your-mail)).</sub>
 
@@ -23,18 +23,24 @@ third-party mail clients. termpost never sees a password or an OAuth token.
 | Reading mail | Mail's own SQLite index and `.emlx` files, read-only, in milliseconds |
 | Mail actions | Mail.app via JavaScript for Automation (send, reply, archive, flag, move…), in the background |
 | Calendar | EventKit through a small Swift helper embedded in the binary |
-| Writing | your `$EDITOR` (Neovim): drafts are plain-text files with headers |
+| Writing | a built-in vim-style compose pane; drafts are plain-text files with headers |
 
 * **Looks like Apple Mail**: a sidebar with Favorites and accounts, a
   three-line message list, and conversations with folded quotes.
 * **Looks like Apple Calendar**: Day, Week, Month, Year and Agenda views,
   a mini-month, calendar colours and a red now-line.
 * **Feels like Neovim**: `hjkl`, counts, `gg`/`G`, `dd`, `za`, `:`
-  commands, a which-key leader menu, and a lualine-style statusline.
+  commands in a LazyVim-style popup with completion (`Tab`) and history
+  (`Up`), a which-key leader menu, and a lualine-style statusline.
+  `cmdline_popup = false` puts the command line back on the bottom row.
 * **Split view**: mail and calendar side by side, or the calendar in its
   own herdr pane.
-* **Undo send**: a sent message waits as long as Mail's "Undo send delay"
-  setting. Press `u`, or run `termpost cancel ID`, to take it back.
+* **Undo**: `u` takes back a delete, archive, move, junk, flag or read
+  change, several steps back. A sent message waits as long as Mail's "Undo
+  send delay" setting, and `u` (or `termpost cancel ID`) stops it too.
+* **Attachments up front**: a paperclip and the file name in the list, an
+  "Attachments" filter for any mailbox, and every file of a conversation
+  listed at the top, one key from your Downloads folder.
 * **23 colour schemes**, previewed live as you browse them.
 * **Fast**: about 5 ms to the first frame and a third of a millisecond per
   keypress. Searching all of a 28k-message mailbox takes about 4 ms. See
@@ -42,11 +48,20 @@ third-party mail clients. termpost never sees a password or an OAuth token.
 
 ## See it in action
 
-**Reply in your editor, with undo send.** `r` opens the reply in Neovim (or
-your `$EDITOR`). After `:wq`, `y` sends it. The message waits out Mail's undo
-delay, and `u` takes it back.
+**Reply in the compose pane, with undo send.** `r` opens the reply in a pane
+beside the conversation, where you write with vim keys (it opens in Normal
+mode). After `:wq`, `y` sends it. The message waits out Mail's undo delay,
+and `u` takes it back.
 
-![Replying: the draft opens in Neovim, y sends, the statusline counts down, and the reply joins the conversation](docs/media/reply.gif)
+![Replying: the draft opens in the compose pane, y sends, the statusline counts down, and the reply joins the conversation](docs/media/reply.gif)
+
+**Attachments.** Messages with files show a paperclip, the count and the
+first file's name. `gA` (or "Attachments" in the sidebar) keeps only those,
+in All Inboxes or any single mailbox. A conversation lists all its files on
+top, with who sent each one; `Enter` opens a file and `D` saves it to
+Downloads, fetching it through Mail if it isn't downloaded yet.
+
+![The paperclip in the message list, the attachments filter, a conversation's files, and saving one to Downloads](docs/media/attachments.gif)
 
 **Search.** `/` filters the list as you type. `<Space>/` searches every
 account and folder at once.
@@ -54,15 +69,16 @@ account and folder at once.
 ![Filtering the inbox, then searching all mail for an itinerary](docs/media/search.gif)
 
 **Calendar.** Day, Week, Month, Year and Agenda views, event details, and new
-events written as a short text file.
+events written in the compose pane as a few `Field: value` lines.
 
-![Switching calendar views, opening an event's details, and creating an event in Neovim](docs/media/calendar.gif)
+![Switching calendar views, opening an event's details, and creating an event in the compose pane](docs/media/calendar.gif)
 
-**Split view and themes.** Mail and calendar side by side. `<C-h>`/`<C-l>`
-move between panes, and the focused pane is drawn in the accent colour.
-`<Space>t` previews 23 colour schemes as you scroll.
+**Split view, commands and themes.** Mail and calendar side by side.
+`<C-h>`/`<C-l>` move between panes, and the focused pane is drawn in the
+accent colour. `:` opens a command popup where `Tab` completes commands and
+their arguments. `<Space>t` previews 23 colour schemes as you scroll.
 
-![Split view with mail and calendar, moving focus between panes, then previewing themes](docs/media/split.gif)
+![Split view with mail and calendar, moving focus between panes, the command popup completing a theme name, then previewing themes](docs/media/split.gif)
 
 **For scripts and AI agents.** Every command prints JSON. Sends from the
 command line wait in the same outbox, so you can cancel an agent's message.
@@ -124,14 +140,39 @@ between panes.
 ## Keys (highlights)
 
 **Mail**: `j/k` move · `l`/`Enter` open conversation · `r` reply · `R` reply
-all · `f` forward · `c` compose · `e` archive · `dd` delete · `s` flag · `u`
-read/unread · `m` move · `!` junk · `/` filter · `<Space>/` search all mail ·
-`A` attachments · `gx` open HTML in browser · `O` open in Mail.app · `ga`
-create an event from the message · `gi gu gf gs gd` jump to inboxes / unread /
-flagged / sent / drafts · `zt` toggle conversations.
+all · `f` forward · `w` write a new message · `e` archive · `dd` delete · `s`
+flag · `U` read/unread · `u` undo (the last delete, archive, move, junk, flag
+or read change; several steps back) · `m` move · `!` junk · `/` filter · `<Space>/` search
+all mail · `A` attachments · `gA` only messages with attachments (also
+"Attachments" in the sidebar; works in any mailbox) · `gx` open HTML in
+browser · `O` open in Mail.app · `ga` create an event from the message ·
+`gi gu gf gs gd` jump to inboxes / unread / flagged / sent / drafts · `zt`
+toggle conversations · `c` calendar only.
+
+Messages with attachments show a coloured paperclip (with the number of
+files) and the first file's name at the start of the preview.
 
 **Reader**: `j/k` scroll · `J/K` next/previous message in the conversation ·
 `za` show/hide quoted text · `h`/`q` back.
+
+**Links**: links are highlighted in the text, HTML mail included, and a click
+opens one in your browser. Without a mouse (or inside tmux), `Tab`/`Shift-Tab`
+move between the links of the open conversation and the statusline shows
+where the chosen one goes; `Enter` (or `o`, `gx`) opens it, `Y` copies it,
+`Esc` clears the choice. `gl` lists every link to pick from. Outlook Safe
+Links are shown as their real destination but opened through Safe Links;
+`mailto:` links start a new message in termpost.
+
+**Attachments**: each message shows its attachments right under its header,
+and a conversation with several messages lists them all at the top, with who
+sent each one and when. Click a name to open it, or the download button next
+to it to save it to your Downloads folder (`download_dir` in the config).
+From the keyboard, `Tab` reaches attachments as well as links: `Enter` opens
+the chosen one and `D` saves it; `D` with nothing chosen saves every
+attachment in the conversation. `A` lists them (`Enter` opens, `Ctrl-S`
+saves). Attachments Mail hasn't downloaded yet ("on server") are fetched
+through Mail in the background. A file that is already in Downloads is not
+saved twice; a different file with the same name gets ` (1)` added.
 
 **Calendar**: `1-5` (or `D W M Y A`) day / week / month / year / agenda ·
 `h/l` day · `j/k` time (or week) · `H/L` previous/next period · `t` today ·
@@ -159,7 +200,21 @@ through.
 
 ## Composing
 
-`c`, `r`, `R`, `f` open a draft in your editor:
+`w` (write), `r`, `R`, `f` open a draft in the compose pane. It takes the right side
+of the screen (where the calendar sits in split view), so the conversation
+stays in view while you write; `<C-h>`/`<C-l>` move between them. On a narrow
+terminal it fills the screen. New events (`o`) open there too, next to the
+calendar.
+
+The pane is a small vim: Normal, Insert, Replace, Visual and Visual-line
+modes, counts, motions (`w b e f t % { }`…), operators with motions and text
+objects (`ciw`, `dap`, `yi(`…), registers (`"+y` uses the macOS clipboard),
+`.`, `u`/`<C-r>`, `/` search and `:%s/old/new/g`. The cursor is a bar in
+Insert mode and a block in Normal mode. A message opens in Normal mode
+(`compose_insert = true` in the config starts new ones in Insert mode on the
+To: line). `?` lists the keys.
+
+The draft is a plain-text file with headers:
 
 ```
 From: Your Name <you@example.edu>
@@ -175,7 +230,17 @@ On …, Someone wrote:
 > …
 ```
 
-After you save and quit the editor, choose what happens next:
+The headers work like form fields. In Insert mode, `Tab` completes addresses
+on To/Cc/Bcc (from people you've written to or heard from), file paths on
+Attach, and calendar names on an event's Calendar line. `Enter` moves to the
+next field and then into the body.
+
+`:w` saves the draft and `:q` closes the pane (a draft you never changed is
+thrown away; a saved one waits under `<Space>d`). `:q!` drops unsaved
+changes. `:nvim` hands the draft to your external editor. If you'd rather
+always use Neovim (or your `$EDITOR`), set `inline_editor = false`.
+
+After `:wq` (or `ZZ`), choose what happens next:
 
 | Key | Action |
 |---|---|
@@ -187,14 +252,15 @@ After you save and quit the editor, choose what happens next:
 
 Drafts you saved in Mail.app (on the Mac, iPhone or the web) are listed under
 `<Space>d` too. `Enter` on a message in a Drafts mailbox does the same thing:
-it opens the draft in your editor. When you send it, the Mail.app copy is
+it opens the draft in the compose pane. When you send it, the Mail.app copy is
 deleted.
 
 The quoted original below your text is for reference. Mail.app adds its own
 quote of the original when the message is sent, so edits to the quote are not
 kept.
 
-In Neovim, `<C-x><C-k>` completes addresses of people you've emailed.
+With `inline_editor = false`, `<C-x><C-k>` in Neovim completes addresses of
+people you've emailed.
 
 When you send, the message waits in termpost's outbox for the delay set in
 Mail.app's Settings → Composing → **Undo send delay** (10 s by default).
@@ -202,16 +268,30 @@ Mail.app's Settings → Composing → **Undo send delay** (10 s by default).
 cancels the send and reopens the draft. `:outbox` lists anything queued or
 failed.
 
-To send, termpost opens Mail's own compose window, pastes your text, checks
-that it arrived intact, and sends it. Mail comes to the front for about half a
-second and then focus returns to your terminal. This is what makes the message
-look hand-written to recipients. If a script sets a message's text instead,
-Mail wraps it in a hidden quote block, so it looks quoted in other mail apps
-(Apple bug FB11734014). If the paste can't be verified, for example because
-you typed into Mail at that moment, termpost discards that window and sends
-with the scripted method. `send_method = "script"` makes it never bring Mail
-forward. This needs Accessibility permission for your terminal (System
-Settings → Privacy & Security → Accessibility).
+To send, termpost opens Mail's own compose window, types your text into it
+and checks that it arrived intact, then sends it. All of this happens in the
+background: Mail is hidden (as with ⌘H) while the window is open, so it is
+never drawn, even under a tiling window manager; focus stays in your terminal,
+the clipboard is not touched, and Mail is put back as it was afterwards. If
+Mail isn't running, termpost starts it hidden. Typing into
+the window is what makes the message look hand-written to recipients. If a
+script sets a message's text instead, Mail wraps it in a hidden quote block,
+so it looks quoted in other mail apps (Apple bug FB11734014). If the text
+can't be verified, termpost discards that window and sends with the scripted
+method (`send_method = "script"` always uses it). Sending needs Accessibility
+permission for your terminal (System Settings → Privacy & Security →
+Accessibility). Mail's Smart Quotes setting (Edit → Substitutions) applies,
+just as when you type in Mail.
+
+With a tiling window manager you can also keep Mail's windows on their own
+workspace, so the compose window has nowhere to tile even for the instant
+before Mail is hidden. For AeroSpace, add to `~/.aerospace.toml`:
+
+```toml
+[[on-window-detected]]
+    if.app-id = 'com.apple.mail'
+    run = 'move-node-to-workspace mail'
+```
 
 Events are edited the same way, with `Title:`, `Calendar:`, `Start:`,
 `End:`, `All-day:`, `Location:`, `URL:` and `Alerts:` headers, then notes.

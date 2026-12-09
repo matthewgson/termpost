@@ -10,7 +10,11 @@ pub struct Config {
     pub transparent: bool,
     /// Use Nerd Font icons (disable if your terminal font lacks them).
     pub icons: bool,
-    /// Editor used for composing mail and editing events. Defaults to $EDITOR, then nvim.
+    /// Write mail and events in termpost's own vim-style compose pane.
+    /// false = suspend the TUI and use `editor` instead.
+    pub inline_editor: bool,
+    /// External editor (`:nvim` in the compose pane, or always when
+    /// `inline_editor = false`). Defaults to $EDITOR, then nvim.
     pub editor: Option<String>,
     /// Fraction of the width given to mail in split view.
     pub split_ratio: f32,
@@ -39,10 +43,17 @@ pub struct Config {
     /// Seconds a sent message waits (and can be undone) before it goes to
     /// Mail.app. Unset = follow Mail's "Undo send delay" setting.
     pub send_delay: Option<u64>,
-    /// "native" (default): paste into Mail's real compose window so the message
-    /// looks hand-written. "script": never bring Mail forward (text arrives
-    /// inside a cite blockquote because of a Mail.app bug).
+    /// "native" (default): type into Mail's real compose window, in the
+    /// background, so the message looks hand-written. "script": set the text
+    /// by script (it arrives inside a cite blockquote because of a Mail.app bug).
     pub send_method: String,
+    /// Folder attachments are saved to (`D` in the reader). Default ~/Downloads.
+    pub download_dir: Option<String>,
+    /// Show the `:` / `/` command line as a popup near the top (like LazyVim)
+    /// instead of on the bottom line.
+    pub cmdline_popup: bool,
+    /// Open a new message in Insert mode (on the To: line). Default: Normal mode.
+    pub compose_insert: bool,
 }
 
 impl Default for Config {
@@ -51,6 +62,7 @@ impl Default for Config {
             theme: "gruvbox".into(),
             transparent: false,
             icons: true,
+            inline_editor: true,
             editor: None,
             split_ratio: 0.56,
             split_min_width: 150,
@@ -79,6 +91,9 @@ impl Default for Config {
             default_from: None,
             send_delay: None,
             send_method: "native".into(),
+            download_dir: None,
+            cmdline_popup: true,
+            compose_insert: false,
         }
     }
 }

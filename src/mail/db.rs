@@ -72,8 +72,13 @@ pub struct MsgRow {
     pub flags: i64,
     pub conversation: i64,
     pub message_id: i64,
-    /// Attachment count (Mail's `attachments` table).
+    /// Attachment count (Mail's `attachments` table; see `msg::fix_attachments`).
     pub att: i64,
+    /// The count Mail keeps in the message flags (bits 10-15; 63 = none).
+    /// It also counts inline images, so it only marks rows to check.
+    pub att_hint: i64,
+    /// The first attachment's name, for the list.
+    pub att_name: String,
     /// Number of messages folded into this row when threading is on.
     pub thread_count: usize,
     pub thread_unread: bool,
@@ -233,7 +238,9 @@ fn qmarks(n: usize) -> String {
 const ROW_SELECT: &str = "SELECT m.ROWID, m.mailbox, COALESCE(a.comment,''), COALESCE(a.address,''),
         COALESCE(m.subject_prefix,'') || COALESCE(s.subject,''), COALESCE(su.summary,''),
         COALESCE(m.date_received, m.date_sent, 0), m.read, m.flagged, m.flags, m.conversation_id, m.message_id,
-        (SELECT count(*) FROM attachments x WHERE x.message = m.ROWID)
+        (SELECT count(*) FROM attachments x WHERE x.message = m.ROWID),
+        (m.flags >> 10) & 63,
+        COALESCE((SELECT name FROM attachments x WHERE x.message = m.ROWID ORDER BY x.ROWID LIMIT 1), '')
     FROM messages m
     LEFT JOIN addresses a ON a.ROWID = m.sender
     LEFT JOIN subjects s ON s.ROWID = m.subject
@@ -254,6 +261,8 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<MsgRow> {
         conversation: r.get(10)?,
         message_id: r.get(11)?,
         att: r.get(12)?,
+        att_hint: r.get(13)?,
+        att_name: r.get(14)?,
         thread_count: 1,
         thread_unread: r.get::<_, i64>(7)? == 0,
     })
@@ -262,8 +271,17 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<MsgRow> {
 /// Load a page of messages, newest first. `filter` is a case-insensitive
 /// substring matched against sender, subject and preview.
 pub fn load_messages(c: &Connection, scope: &Scope, boxes: &[Mailbox], filter: &str, limit: usize) -> Result<Vec<MsgRow>> {
+    load_messages_with(c, scope, boxes, filter, limit, false)
+}
+
+/// `load_messages`, optionally only messages that may have attachments
+/// (confirm with `msg::fix_attachments`).
+pub fn load_messages_with(c: &Connection, scope: &Scope, boxes: &[Mailbox], filter: &str, limit: usize, att_only: bool) -> Result<Vec<MsgRow>> {
     let (w, args) = scope_sql(scope, boxes);
     let mut sql = format!("{ROW_SELECT} WHERE m.deleted = 0 AND {w}");
+    if att_only {
+        sql.push_str(" AND (EXISTS (SELECT 1 FROM attachments x WHERE x.message = m.ROWID) OR ((m.flags >> 10) & 63) BETWEEN 1 AND 62)");
+    }
     let mut vals: Vec<rusqlite::types::Value> = args.into_iter().map(rusqlite::types::Value::from).collect();
     let terms: Vec<String> = filter.split_whitespace().map(|t| format!("%{}%", t.replace('%', ""))).collect();
     for t in &terms {
@@ -294,6 +312,11 @@ pub fn thread(rows: Vec<MsgRow>) -> Vec<MsgRow> {
                 t.thread_count += 1;
                 t.thread_unread |= !r.read;
                 t.flagged |= r.flagged;
+                // a conversation shows a paperclip if any message has one
+                t.att += r.att;
+                if t.att_name.is_empty() {
+                    t.att_name = r.att_name;
+                }
                 continue;
             }
             idx.insert(r.conversation, out.len());
@@ -357,6 +380,18 @@ pub fn copies(c: &Connection, message_id: i64) -> Vec<MsgRow> {
     let sql = format!("{ROW_SELECT} WHERE m.deleted = 0 AND m.message_id = ? LIMIT 50");
     let Ok(mut st) = c.prepare_cached(&sql) else { return vec![] };
     st.query_map([message_id], map_row).map(|it| it.flatten().collect()).unwrap_or_default()
+}
+
+/// Where a moved message ended up: its row in `mailbox` (the same ROWID when
+/// Mail moved it in place, a new one when it copied it there).
+pub fn moved_copy(c: &Connection, message_id: i64, old_id: i64, mailbox: i64) -> Option<i64> {
+    c.query_row(
+        "SELECT ROWID FROM messages WHERE ((message_id = ?1 AND ?1 != 0) OR ROWID = ?2) AND mailbox = ?3 AND deleted = 0
+         ORDER BY ROWID DESC LIMIT 1",
+        [message_id, old_id, mailbox],
+        |r| r.get(0),
+    )
+    .ok()
 }
 
 pub fn load_row(c: &Connection, id: i64) -> Result<MsgRow> {
@@ -441,13 +476,20 @@ pub fn find_reply_target(c: &Connection, subject: &str, from: &[String], drafts:
 
 /// Addresses for To:/Cc: completion, most frequently used first.
 pub fn address_book(c: &Connection) -> Vec<(String, String)> {
+    // people you've written to or heard from, most frequent first
     let Ok(mut st) = c.prepare(
-        "SELECT a.address, a.comment, count(*) n FROM recipients r JOIN addresses a ON a.ROWID = r.address
-         GROUP BY a.ROWID ORDER BY n DESC LIMIT 3000",
+        "SELECT a.address, max(a.comment), sum(x.n) n FROM (
+             SELECT address id, count(*) n FROM recipients GROUP BY address
+             UNION ALL
+             SELECT sender id, count(*) n FROM messages WHERE sender IS NOT NULL GROUP BY sender
+         ) x JOIN addresses a ON a.ROWID = x.id
+         WHERE a.address LIKE '%@%' AND a.address NOT LIKE '%noreply%' AND a.address NOT LIKE '%no-reply%'
+           AND a.address NOT LIKE '%donotreply%'
+         GROUP BY lower(a.address) ORDER BY n DESC LIMIT 5000",
     ) else {
         return vec![];
     };
-    st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))
         .map(|it| it.flatten().collect())
         .unwrap_or_default()
 }

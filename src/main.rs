@@ -3,6 +3,7 @@ mod cal;
 mod cli;
 mod config;
 mod demo;
+mod editor;
 mod mail;
 mod theme;
 mod ui;
@@ -13,7 +14,8 @@ use config::Config;
 use ratatui::{
     DefaultTerminal,
     crossterm::{
-        event::{self, DisableMouseCapture, EnableMouseCapture, Event},
+        cursor::SetCursorStyle,
+        event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event},
         execute,
         terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
     },
@@ -89,19 +91,33 @@ fn main() -> anyhow::Result<()> {
     std::thread::spawn(mail::outbox::resume);
     let mut app = App::new(cfg, layout, cfg_err);
     let mut terminal = ratatui::init();
-    let _ = execute!(stdout(), EnableMouseCapture);
+    let _ = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
     let res = run(&mut terminal, &mut app);
-    let _ = execute!(stdout(), DisableMouseCapture);
+    app.save_composer_on_exit();
+    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste, SetCursorStyle::DefaultUserShape);
     ratatui::restore();
     res
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
     let mut last_tick = Instant::now();
+    let mut shape = None;
     loop {
         if app.dirty {
             terminal.draw(|f| ui::draw(f, app))?;
             app.dirty = false;
+            // vim's cursor shapes in the compose pane
+            let want = app.cursor_shape();
+            if want != shape {
+                let st = match want {
+                    Some(editor::VMode::Insert) => SetCursorStyle::SteadyBar,
+                    Some(editor::VMode::Replace) => SetCursorStyle::SteadyUnderScore,
+                    Some(_) => SetCursorStyle::SteadyBlock,
+                    None => SetCursorStyle::DefaultUserShape,
+                };
+                let _ = execute!(stdout(), st);
+                shape = want;
+            }
         }
         if event::poll(Duration::from_millis(30))? {
             // drain all pending input before redrawing (keeps key-repeat snappy)
@@ -109,6 +125,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
                 match event::read()? {
                     Event::Key(k) if k.kind == event::KeyEventKind::Press => app.on_key(k),
                     Event::Mouse(m) => app.on_mouse(m),
+                    Event::Paste(s) => app.on_paste(s),
                     Event::Resize(..) => app.dirty = true,
                     _ => {}
                 }
@@ -125,6 +142,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
             last_tick = Instant::now();
         }
         if let Some(job) = app.editor_job.take() {
+            let _ = execute!(stdout(), SetCursorStyle::DefaultUserShape);
+            shape = None;
             let ok = run_editor(terminal, app, &job);
             app.editor_done(job, ok);
             terminal.clear()?;
@@ -141,7 +160,7 @@ fn run_editor(terminal: &mut DefaultTerminal, app: &App, job: &EditorJob) -> boo
         EditorJob::Mail(d) => (d.path.clone(), d.cursor_line, true),
         EditorJob::Event(d) => (d.path.clone(), 1, false),
     };
-    let _ = execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen);
+    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen);
     let _ = disable_raw_mode();
 
     let editor = app.cfg.editor();
@@ -164,7 +183,7 @@ fn run_editor(terminal: &mut DefaultTerminal, app: &App, job: &EditorJob) -> boo
     let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
 
     let _ = enable_raw_mode();
-    let _ = execute!(stdout(), EnterAlternateScreen, EnableMouseCapture);
+    let _ = execute!(stdout(), EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste);
     let _ = terminal.clear();
     ok
 }

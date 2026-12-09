@@ -165,6 +165,12 @@ def mail():
     s.keys("s", gap=1.0)
     s.keys("j", gap=0.6)
     s.keys("e", gap=1.4)
+    s.cap("u undoes it: the message is back in the inbox")
+    s.keys("u", gap=1.8)
+    s.cap("Undo goes back step by step: delete, archive, move, flag, read")
+    s.keys("dd", gap=0.25)
+    s.sleep(1.0)
+    s.keys("u", gap=1.8)
     s.cap("h again focuses the sidebar: accounts and mailboxes")
     s.keys("h", gap=0.8)
     s.keys("jjjjj", gap=0.35)
@@ -176,17 +182,17 @@ def mail():
 
 def reply():
     s = Scene("reply", "termpost demo mail")
-    s.cap("r replies: the draft opens in your editor (Neovim here)")
+    s.cap("r opens the reply in a compose pane beside the conversation")
     s.sleep(1.2)
-    s.keys("r", gap=1.6)
-    s.cap("Write above the quote, then :wq")
+    s.keys("r", gap=1.8)
+    s.cap("It is a small vim: i to write above the quote, then :wq")
     s.keys("i", gap=0.2)
     s.text("Noon on Friday works. See you at Elm Street!")
     s.sleep(0.4)
     s.key("Escape", gap=0.4)
     s.text(":wq", ms=120)
     s.key("Enter", gap=1.0)
-    s.cap("y sends; e edits again, p postpones, D discards")
+    s.cap("y sends; e edits again, m opens in Mail, p postpones, D discards")
     s.sleep(1.2)
     s.keys("y", gap=0.6)
     s.cap("It waits out Mail's undo-send delay (u takes it back)")
@@ -217,6 +223,26 @@ def search():
     return s
 
 
+def attachments():
+    s = Scene("attachments", "termpost demo mail")
+    s.cap("Mail with attachments: a paperclip, the count and the file name")
+    s.sleep(2.6)
+    s.cap("gA shows only mail with attachments, in any mailbox")
+    s.keys("gA", gap=0.3)
+    s.sleep(1.8)
+    s.cap("A conversation lists every file on top, and who sent it when")
+    s.keys("l", gap=2.6)
+    s.cap("Tab picks a file: Enter opens it, D saves it to Downloads")
+    s.key("Tab", gap=0.9)
+    s.key("Tab", gap=0.9)
+    s.keys("D", gap=2.2)
+    s.cap("Files Mail hasn't downloaded yet are fetched through Mail")
+    s.keys("h", gap=0.6)
+    s.keys("gA", gap=0.3)
+    s.sleep(1.8)
+    return s
+
+
 def calendar():
     s = Scene("calendar", "termpost demo cal")
     s.cap("The calendar: Day, Week, Month, Year and Agenda (D W M Y A)")
@@ -230,9 +256,8 @@ def calendar():
     s.key("Tab", gap=0.7, n=2)
     s.key("Enter", gap=2.6)
     s.key("Escape", gap=0.6)
-    s.cap("o creates an event, as a short text file in your editor")
+    s.cap("o creates an event in the compose pane: just fill in the fields")
     s.keys("o", gap=1.4)
-    s.keys("A", gap=0.2)
     s.text("Coffee with Maya")
     s.key("Escape", gap=0.3)
     s.keys("jjcc", gap=0.15)
@@ -260,6 +285,16 @@ def split():
     s.key("Ctrl+L", gap=1.2)
     s.keys("jj", gap=0.4)
     s.key("Ctrl+H", gap=1.2)
+    s.cap(": opens a command popup; Tab completes commands and arguments")
+    s.keys(":", gap=0.5)
+    s.text("the", ms=150)
+    s.sleep(0.6)
+    s.key("Tab", gap=0.5)
+    s.key("Space", gap=0.2)
+    s.text("to", ms=150)
+    s.sleep(1.0)
+    s.key("Tab", gap=0.8)
+    s.key("Enter", gap=1.4)
     s.cap("Space t previews 23 colour schemes live")
     s.key("Space", gap=0.15)
     s.keys("t", gap=1.0)
@@ -290,7 +325,7 @@ def agent():
     return s
 
 
-SCENES = {f.__name__: f for f in [mail, reply, search, calendar, split, agent]}
+SCENES = {f.__name__: f for f in [mail, reply, attachments, search, calendar, split, agent]}
 
 if __name__ == "__main__":
     names = sys.argv[1:] or list(SCENES)

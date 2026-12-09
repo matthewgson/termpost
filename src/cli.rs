@@ -25,7 +25,7 @@ use std::{
 };
 
 pub const COMMANDS: &[&str] = &[
-    "accounts", "mailboxes", "list", "search", "read", "drafts", "draft", "send", "outbox", "cancel", "mark", "calendars", "events", "event",
+    "accounts", "mailboxes", "list", "search", "read", "save", "drafts", "draft", "send", "outbox", "cancel", "mark", "calendars", "events", "event",
     "themes", "agent-guide",
 ];
 
@@ -37,13 +37,18 @@ MAIL — READ
   termpost list [where] [--limit N] [--query TEXT]
         where: --inbox (default, all inboxes) | --unread | --flagged | --sent
                | --drafts | --all | --mailbox NAME|ID   (NAME may be "Account/Path")
+        --attachments: only messages with attachments
   termpost search TEXT [--limit N]     search every mailbox (sender, subject, preview)
   termpost read ID [--thread]          one message (or its whole conversation) as text
+  termpost save ID [--name FILE] [--to DIR]
+        save the message's attachments (or just FILE) to DIR, default ~/Downloads
   termpost drafts                      termpost's postponed drafts and Mail.app's Drafts folders
 
 MAIL — WRITE
-  termpost draft [compose options] [--open]
-        Save a draft (resume it in the TUI with <Space>d), or --open it in Mail.app.
+  termpost draft [compose options] [--save-to-mail | --open]
+        Save a termpost draft (resume it in the TUI with <Space>d), or
+        --save-to-mail: into Mail's Drafts folder, in the background (prints its id),
+        --open: in a Mail.app compose window.
   termpost draft --draft MAIL_ID       copy a Mail.app draft into an editable termpost draft
   termpost send --draft MAIL_ID|PATH   send a Mail.app draft or a termpost draft file
         (a sent Mail.app draft is removed from its Drafts folder)
@@ -62,7 +67,9 @@ MAIL — WRITE
     --attach PATH                      repeat for several files
     --from ADDR                        default: the account the message came to
     --reply ID | --reply-all ID | --forward ID
-                                       recipients, subject and quote filled in
+                                       recipients, subject and quote filled in;
+                                       --to/--cc then ADD to those recipients
+    --replace-to  --replace-cc         with a reference: replace those lists instead
     --no-quote  --no-signature
     --file PATH                        a complete draft in termpost's format:
                                        From:/To:/Cc:/Bcc:/Subject:/Attach: headers,
@@ -167,6 +174,7 @@ fn dispatch(cmd: &str, rest: &[String], cfg: &Config) -> Result<Value> {
         "list" => list(rest),
         "search" => search(rest),
         "read" => read(rest),
+        "save" => save(rest),
         "draft" => compose_cmd(rest, cfg, false),
         "send" => compose_cmd(rest, cfg, true),
         "outbox" => Ok(outbox_json()),
@@ -315,7 +323,12 @@ fn list(rest: &[String]) -> Result<Value> {
     } else {
         Scope::AllInboxes
     };
-    let rows = db::load_messages(&m.conn, &scope, &m.boxes, a.get("query").unwrap_or(""), a.num("limit", 30)?)?;
+    let only = a.flag("attachments");
+    let mut rows = db::load_messages_with(&m.conn, &scope, &m.boxes, a.get("query").unwrap_or(""), a.num("limit", 30)?, only)?;
+    msg::fix_attachments(&mut rows, &m.boxes);
+    if only {
+        rows.retain(|r| r.att > 0);
+    }
     Ok(json!(rows.iter().map(|r| m.row_json(r)).collect::<Vec<_>>()))
 }
 
@@ -325,7 +338,8 @@ fn search(rest: &[String]) -> Result<Value> {
         bail!("usage: termpost search TEXT");
     }
     let m = MailDb::open()?;
-    let rows = db::load_messages(&m.conn, &Scope::Everywhere, &m.boxes, &a.pos.join(" "), a.num("limit", 50)?)?;
+    let mut rows = db::load_messages(&m.conn, &Scope::Everywhere, &m.boxes, &a.pos.join(" "), a.num("limit", 50)?)?;
+    msg::fix_attachments(&mut rows, &m.boxes);
     Ok(json!(rows.iter().map(|r| m.row_json(r)).collect::<Vec<_>>()))
 }
 
@@ -371,6 +385,41 @@ fn read(rest: &[String]) -> Result<Value> {
     Ok(message_json(&m, &row))
 }
 
+fn save(rest: &[String]) -> Result<Value> {
+    let a = Args::parse(rest, &["name", "to"])?;
+    let id = a.pos.first().ok_or_else(|| anyhow!("usage: termpost save ID [--name FILE] [--to DIR]"))?;
+    let m = MailDb::open()?;
+    let row = m.row(id)?;
+    let mb = m.mbox(row.mailbox).ok_or_else(|| anyhow!("mailbox of message {id} not found"))?.clone();
+    let p = msg::load(row.id, &mb).ok_or_else(|| anyhow!("Mail.app hasn't downloaded message {id} yet"))?;
+    let dir = match a.get("to") {
+        Some(d) => std::path::PathBuf::from(d),
+        None => msg::downloads_dir(&Config::load().0),
+    };
+    let atts: Vec<_> = p.attachments.iter().filter(|x| a.get("name").map(|n| n == x.name).unwrap_or(true)).collect();
+    if atts.is_empty() {
+        bail!("{}", if a.get("name").is_some() { "no attachment by that name" } else { "message has no attachments" });
+    }
+    let mut saved = Vec::new();
+    for x in atts {
+        let path = if msg::materialize_attachment(row.id, &mb, x).is_some() {
+            msg::save_attachment(row.id, &mb, x, &dir)?
+        } else {
+            // not downloaded yet: Mail fetches and saves it
+            let m = MailDb::open()?.with_accounts()?;
+            let cfg = Config::default();
+            let r = m.ctx(&cfg).msg_ref(&row, false).ok_or_else(|| anyhow!("can't reference message {id} in Mail.app"))?;
+            std::fs::create_dir_all(&dir)?;
+            let dest = msg::free_path(&dir, &x.name, None);
+            actions::save_attachment_via_mail(&r, &x.name, &dest)?;
+            dest
+        };
+        let size = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(x.size);
+        saved.push(json!({"name": x.name, "path": path.display().to_string(), "size": size}));
+    }
+    Ok(json!({"saved": saved}))
+}
+
 fn mark(rest: &[String]) -> Result<Value> {
     let a = Args::parse(rest, &[])?;
     let id = a.pos.first().ok_or_else(|| anyhow!("usage: termpost mark ID --read|--unread|--flag|--unflag"))?;
@@ -399,6 +448,17 @@ fn mark(rest: &[String]) -> Result<Value> {
 
 fn addr_list(a: &Args, k: &str) -> Vec<(String, String)> {
     a.all(k).iter().flat_map(|v| compose::parse_list(v)).collect()
+}
+
+/// Add `extra` to `list`, skipping addresses already in `list` or `also`
+/// (compared without case).
+fn add_addrs(list: &mut Vec<(String, String)>, also: &[(String, String)], extra: Vec<(String, String)>) {
+    for (n, a) in extra {
+        let seen = |l: &[(String, String)]| l.iter().any(|x| x.1.eq_ignore_ascii_case(&a));
+        if !seen(list) && !seen(also) {
+            list.push((n, a));
+        }
+    }
 }
 
 fn compose_cmd(rest: &[String], cfg: &Config, send: bool) -> Result<Value> {
@@ -471,11 +531,18 @@ fn build_draft(a: &Args, cfg: &Config) -> Result<compose::Draft> {
     if let Some(f) = a.get("from") {
         t.from = f.to_string();
     }
-    if !a.all("to").is_empty() {
-        t.to = addr_list(&a, "to");
-    }
-    if !a.all("cc").is_empty() {
-        t.cc = addr_list(&a, "cc");
+    // With --reply/--reply-all/--forward, --to and --cc add to the recipients
+    // filled in from the original; --replace-to / --replace-cc set them outright.
+    for (k, cc) in [("to", false), ("cc", true)] {
+        let extra = addr_list(a, k);
+        if extra.is_empty() && !a.flag(&format!("replace-{k}")) {
+            continue;
+        }
+        let (list, other) = if cc { (&mut t.cc, &t.to) } else { (&mut t.to, &t.cc) };
+        if reference.is_none() || a.flag(&format!("replace-{k}")) {
+            list.clear();
+        }
+        add_addrs(list, other, extra);
     }
     t.bcc = addr_list(&a, "bcc");
     if let Some(s) = a.get("subject") {
@@ -504,11 +571,40 @@ fn finish_compose(a: &Args, cfg: &Config, send: bool, draft: compose::Draft, gen
             compose::discard(&draft.path);
             return Ok(json!({"opened_in_mail": true, "subject": o.subject}));
         }
+        if a.flag("save-to-mail") {
+            let mut o = compose::parse_draft(&draft)?;
+            o.save_only = true;
+            let m = MailDb::open()?;
+            let before: HashSet<i64> = db::load_messages(&m.conn, &Scope::AllDrafts, &m.boxes, "", 500)?.iter().map(|r| r.id).collect();
+            actions::send(&o, cfg.native_send())?;
+            compose::discard(&draft.path);
+            // the new draft's id, once Mail has indexed it
+            let mut id = None;
+            for _ in 0..50 {
+                let m = MailDb::open()?;
+                id = db::load_messages(&m.conn, &Scope::AllDrafts, &m.boxes, "", 50)?.into_iter().find(|r| !before.contains(&r.id) && r.subject == o.subject).map(|r| r.id);
+                if id.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            return Ok(json!({
+                "saved_to_mail": true,
+                "id": id,
+                "subject": o.subject,
+                "to": o.to.iter().map(|x| x.1.clone()).collect::<Vec<_>>(),
+                "cc": o.cc.iter().map(|x| x.1.clone()).collect::<Vec<_>>(),
+                "bcc": o.bcc.iter().map(|x| x.1.clone()).collect::<Vec<_>>(),
+                "note": if id.is_some() { "In Mail's Drafts folder. `termpost send --draft <id>` sends it." } else { "Saved in Mail; it hasn't shown up in the Drafts index yet, see `termpost drafts`." },
+            }));
+        }
         let o = compose::parse_draft(&draft).ok();
         return Ok(json!({
             "draft": draft.path,
             "subject": o.as_ref().map(|o| o.subject.clone()),
             "to": o.as_ref().map(|o| o.to.iter().map(|x| x.1.clone()).collect::<Vec<_>>()),
+            "cc": o.as_ref().map(|o| o.cc.iter().map(|x| x.1.clone()).collect::<Vec<_>>()),
+            "bcc": o.as_ref().map(|o| o.bcc.iter().map(|x| x.1.clone()).collect::<Vec<_>>()),
             "note": "Edit the file if needed, then `termpost send --draft <path>` — or resume it in the TUI with <Space>d.",
         }));
     }
@@ -563,12 +659,20 @@ fn finish_compose(a: &Args, cfg: &Config, send: bool, draft: compose::Draft, gen
 fn drafts() -> Result<Value> {
     let mut out: Vec<Value> = compose::list_drafts()
         .into_iter()
-        .map(|(p, subj, to)| json!({"source": "termpost", "draft": p, "subject": subj, "to": to}))
+        .map(|(p, subj, to, cc)| json!({"source": "termpost", "draft": p, "subject": subj, "to": to, "cc": cc}))
         .collect();
     let m = MailDb::open()?;
     for r in db::load_messages(&m.conn, &Scope::AllDrafts, &m.boxes, "", 100)? {
-        let to = db::recipients(&m.conn, r.id).map(|rc| rc.to.into_iter().map(|x| x.1).collect::<Vec<_>>()).unwrap_or_default();
         let mb = m.mbox(r.mailbox);
+        // the draft's own headers: Mail's index files a draft's Cc under To
+        let (to, cc) = match mb.and_then(|b| msg::load(r.id, b)).filter(|p| !p.to.is_empty() || !p.cc.is_empty()) {
+            Some(p) => (p.to, p.cc),
+            None => {
+                let rc = db::recipients(&m.conn, r.id).unwrap_or_default();
+                (rc.to, rc.cc)
+            }
+        };
+        let (to, cc): (Vec<String>, Vec<String>) = (to.into_iter().map(|x| x.1).collect(), cc.into_iter().map(|x| x.1).collect());
         out.push(json!({
             "source": "mail",
             "id": r.id,
@@ -576,6 +680,7 @@ fn drafts() -> Result<Value> {
             "account": mb.map(|b| m.account_name(&b.account, &b.scheme)),
             "subject": r.subject,
             "to": to,
+            "cc": cc,
         }));
     }
     Ok(json!(out))

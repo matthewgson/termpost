@@ -11,7 +11,13 @@ transparent = false
 # Nerd Font icons. Set false if you see boxes/question marks.
 icons = true
 
-# Editor for composing mail and editing events (default: $EDITOR, then nvim).
+# Mail and events are written in termpost's own compose pane, which opens
+# beside the mail list (where the calendar is in split view) and speaks vim:
+# modes, motions, operators, text objects, counts, registers, . and u, / and :s.
+# :w saves the draft, :wq (or ZZ) asks to send, :q closes, :nvim continues in
+# your external editor. Set false to always use the external editor instead.
+inline_editor = true
+# External editor (default: $EDITOR, then nvim).
 # editor = "nvim"
 
 # Split view: fraction of width for mail; start split when the terminal is this wide.
@@ -44,13 +50,25 @@ fold_quotes = true
 hidden_mailboxes = ["Conversation History", "Journal", "Tasks", "Notes", "Outbox", "Scheduled", "SendLater", "Sync Issues", "[Gmail]Trash"]
 
 # How messages are handed to Mail.app:
-#   "native" (default) - termpost opens Mail's own compose window, pastes your
-#       text, checks it, and sends. Mail comes to the front for about half a
-#       second. Replies keep Mail's own quote, threading and signature, and
-#       recipients see an ordinary message.
-#   "script" - never brings Mail forward, but because of a Mail.app bug
+#   "native" (default) - termpost opens Mail's own compose window off screen,
+#       types your text into it in the background, checks it, and sends. Mail
+#       never comes to the front. Replies keep Mail's own quote, threading and
+#       signature, and recipients see an ordinary message.
+#   "script" - sets the text by script; because of a Mail.app bug
 #       (FB11734014) recipients see your text inside a quote bar.
 # send_method = "native"
+
+# Where `D` in the reader saves attachments (default: your Downloads folder).
+# download_dir = "~/Downloads"
+
+# The `:` command line (and `/` search) as a popup near the top of the screen,
+# with matching commands listed under it (Tab / Shift-Tab to pick). false =
+# the classic bottom line.
+# cmdline_popup = true
+
+# Messages open in the compose pane in Normal mode (press i, a, A, o … to
+# type). true = start a new message in Insert mode on the To: line.
+# compose_insert = false
 
 # Plain-text signatures by sending address. Mail.app adds the signature you
 # chose in Mail's settings when sending natively, so set these only for

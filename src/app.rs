@@ -1,6 +1,7 @@
 use crate::{
     cal::{self, CalClient, CalMsg, Calendar, Event, template::EventDraft},
     config::Config,
+    editor::{Completer, Editor, Ex, Resp, VMode},
     mail::{
         actions::{self, Account, MsgRef, Outgoing},
         compose::{self, Draft, Template},
@@ -51,6 +52,7 @@ pub enum Focus {
     List,
     Reader,
     Cal,
+    Compose,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,10 +101,34 @@ pub enum Level {
     Error,
 }
 
+/// A mail action that `u` can take back.
+#[derive(Clone, Debug)]
+pub enum UndoOp {
+    /// rows with their read state before
+    Read(Vec<(MsgRow, bool)>),
+    /// rows with their flag before
+    Flag(Vec<(MsgRow, bool)>),
+    /// delete / archive / junk / move: what moved, from where to where
+    Moved { what: String, items: Vec<Moved> },
+}
+
+#[derive(Clone, Debug)]
+pub struct Moved {
+    pub old_id: i64,
+    pub message_id: i64,
+    pub conversation: i64,
+    /// where it was (account name, path), to move it back to
+    pub from: (String, String),
+    /// where it went: account name, path and mailbox id
+    pub to: (String, String, i64),
+}
+
 #[derive(Clone, Debug)]
 pub enum SideKind {
     Header,
     Scope(Scope),
+    /// "Attachments": show only messages with attachments, in any mailbox.
+    AttFilter,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +148,16 @@ pub struct Reader {
     pub total_lines: usize,
     pub height: usize,
     pub follow_focus: bool,
+    /// Links in the conversation, in reading order: (url, link text).
+    pub links: Vec<(String, String)>,
+    /// The link chosen with Tab / S-Tab (an index into `links`).
+    pub link_sel: Option<usize>,
+    /// Scroll the chosen link into view on the next draw.
+    pub link_follow: bool,
+    /// Where links are on screen: (x0, x1, y, link index).
+    pub hits: Vec<(u16, u16, u16, usize)>,
+    /// Attachment download buttons on screen: (x0, x1, y, message id, attachment index).
+    pub saves: Vec<(u16, u16, u16, i64, usize)>,
 }
 
 #[derive(Clone)]
@@ -134,6 +170,9 @@ pub enum PickValue {
     Theme(String),
     Outbox(String),
     MailDraft(i64),
+    Link(String),
+    /// Save these attachments (message id, index) to the downloads folder.
+    SaveAttachments(Vec<(i64, usize)>),
 }
 
 pub struct PickItem {
@@ -214,6 +253,53 @@ pub enum EditorJob {
     Event(EventDraft),
 }
 
+impl EditorJob {
+    pub fn path(&self) -> &std::path::Path {
+        match self {
+            EditorJob::Mail(d) => &d.path,
+            EditorJob::Event(d) => &d.path,
+        }
+    }
+}
+
+/// The compose pane: a draft (mail or event) open in the built-in editor.
+pub struct Composer {
+    pub ed: Editor,
+    pub job: EditorJob,
+    /// Where focus goes back to when the pane closes.
+    pub return_focus: Focus,
+}
+
+impl Composer {
+    pub fn title(&self) -> &'static str {
+        match &self.job {
+            EditorJob::Mail(d) => match d.meta.kind.as_str() {
+                "reply" => "Reply",
+                "replyall" => "Reply All",
+                "forward" => "Forward",
+                _ => "New Message",
+            },
+            EditorJob::Event(d) => {
+                if d.editing.is_some() {
+                    "Edit Event"
+                } else {
+                    "New Event"
+                }
+            }
+        }
+    }
+
+    /// The value of a header line ("Subject", "Title"), as currently typed.
+    pub fn header(&self, key: &str) -> String {
+        let he = self.ed.header_end();
+        self.ed.lines[..he]
+            .iter()
+            .map(|l| l.iter().collect::<String>())
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(key)).map(|(_, v)| v.trim().to_string()))
+            .unwrap_or_default()
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 pub struct MailState {
@@ -225,6 +311,8 @@ pub struct MailState {
     pub side_sel: usize,
     pub scope: Scope,
     pub filter: String,
+    /// Only messages with attachments (`gA`, or "Attachments" in the sidebar).
+    pub att_only: bool,
     pub rows: Vec<MsgRow>,
     pub raw_count: usize,
     pub sel: usize,
@@ -241,11 +329,14 @@ pub struct MailState {
     pub bodies: HashMap<i64, Option<Parsed>>,
     pub loading: HashSet<i64>,
     pub pending_removed: HashMap<i64, Instant>,
+    /// After an undo: put the cursor on this message (Message-ID hash,
+    /// conversation) once it is back in the list.
+    pub select_after: Option<(i64, i64, Instant)>,
     pub pending_flags: HashMap<i64, (Option<bool>, Option<bool>, Instant)>, // (read, flagged)
     pub preview_due: Option<Instant>,
     pub reload_due: Option<Instant>,
     pub list_height: usize,
-    pub render_cache: HashMap<(i64, u16, bool), Vec<msg::BodyLine>>,
+    pub render_cache: HashMap<(i64, u16, bool), msg::Rendered>,
 }
 
 pub struct CalState {
@@ -275,6 +366,9 @@ pub struct UiRects {
     pub list: Rect,
     pub reader: Rect,
     pub cal: Rect,
+    pub compose: Rect,
+    /// The text area inside the compose pane (for mouse clicks).
+    pub compose_text: Rect,
 }
 
 pub struct App {
@@ -296,19 +390,29 @@ pub struct App {
     pub busy: usize,
     pub quit: bool,
     pub editor_job: Option<EditorJob>,
+    pub composer: Option<Composer>,
     pub mail: Option<MailState>,
     pub cal: CalState,
     pub rects: UiRects,
     pub dirty: bool,
     pub last_clock: u32,
     pub cmd_history: Vec<String>,
+    /// `:` line completion: the chosen entry, and what was typed before cycling.
+    pub cmd_sel: Option<usize>,
+    pub cmd_typed: String,
+    /// Position while walking `:` history with Up/Down.
+    pub hist_pos: Option<usize>,
     /// Set after the first key/mouse input; auto mark-as-read waits for it.
     pub interacted: bool,
     /// Theme to restore if the theme picker is cancelled.
     pub theme_before: Option<String>,
     /// Sends started here that are still counting down / in flight.
     pub outbox_watch: Vec<OutWatch>,
+    /// Mail actions to undo with `u`, newest last.
+    pub undo: Vec<UndoOp>,
     last_outbox_poll: Instant,
+    /// Formatted addresses for To/Cc/Bcc completion, and when they were read.
+    addr_cache: Option<(Instant, Vec<String>)>,
 }
 
 pub struct OutWatch {
@@ -345,6 +449,7 @@ impl App {
             busy: 0,
             quit: false,
             editor_job: None,
+            composer: None,
             mail: None,
             cal: CalState {
                 client: None,
@@ -367,14 +472,26 @@ impl App {
                 grid_rows: 30,
                 rows_per_hour: 2,
             },
-            rects: UiRects { sidebar: Rect::default(), list: Rect::default(), reader: Rect::default(), cal: Rect::default() },
+            rects: UiRects {
+                sidebar: Rect::default(),
+                list: Rect::default(),
+                reader: Rect::default(),
+                cal: Rect::default(),
+                compose: Rect::default(),
+                compose_text: Rect::default(),
+            },
             dirty: true,
             last_clock: 0,
             cmd_history: vec![],
+            cmd_sel: None,
+            cmd_typed: String::new(),
+            hist_pos: None,
             interacted: false,
             theme_before: None,
             outbox_watch: Vec::new(),
+            undo: Vec::new(),
             last_outbox_poll: Instant::now(),
+            addr_cache: None,
             cfg,
         };
         if let Some(e) = cfg_err {
@@ -419,6 +536,7 @@ impl App {
             side_sel: 1,
             scope: Scope::AllInboxes,
             filter: String::new(),
+            att_only: false,
             rows: vec![],
             raw_count: 0,
             sel: 0,
@@ -432,6 +550,7 @@ impl App {
             bodies: HashMap::new(),
             loading: HashSet::new(),
             pending_removed: HashMap::new(),
+            select_after: None,
             pending_flags: HashMap::new(),
             preview_due: Some(Instant::now()),
             reload_due: None,
@@ -520,6 +639,7 @@ impl App {
             SideItem { kind: SideKind::Scope(Scope::Flagged), label: "Flagged".into(), icon: icon("flag"), unread: 0 },
             SideItem { kind: SideKind::Scope(Scope::AllDrafts), label: "Drafts".into(), icon: icon("drafts"), unread: 0 },
             SideItem { kind: SideKind::Scope(Scope::AllSent), label: "Sent".into(), icon: icon("sent"), unread: 0 },
+            SideItem { kind: SideKind::AttFilter, label: "Attachments".into(), icon: icon("attach"), unread: 0 },
         ];
         // Accounts in a stable order: the ones Mail knows about first.
         let mut accts: Vec<String> = Vec::new();
@@ -594,7 +714,7 @@ impl App {
     pub fn reload_list(&mut self, keep: bool) {
         let Some(m) = self.mail.as_mut() else { return };
         let keep_id = if keep { m.rows.get(m.sel).map(|r| r.id) } else { None };
-        let raw = match db::load_messages(&m.conn, &m.scope, &m.boxes, &m.filter, m.limit) {
+        let raw = match db::load_messages_with(&m.conn, &m.scope, &m.boxes, &m.filter, m.limit, m.att_only) {
             Ok(r) => r,
             Err(e) => {
                 let s = format!("query failed: {e}");
@@ -604,6 +724,11 @@ impl App {
         };
         let m = self.mail.as_mut().unwrap();
         m.raw_count = raw.len();
+        let mut raw = raw;
+        msg::fix_attachments(&mut raw, &m.boxes);
+        if m.att_only {
+            raw.retain(|r| r.att > 0);
+        }
         let now = Instant::now();
         m.pending_removed.retain(|_, t| now.duration_since(*t) < Duration::from_secs(20));
         m.pending_flags.retain(|_, t| now.duration_since(t.2) < Duration::from_secs(20));
@@ -625,6 +750,19 @@ impl App {
                 m.sel = i;
             }
         }
+        if let Some((mid, conv, t)) = m.select_after {
+            let found = m.rows.iter().position(|r| (mid != 0 && r.message_id == mid) || (conv != 0 && r.conversation == conv));
+            if let Some(i) = found {
+                if m.sel != i {
+                    m.sel = i;
+                    m.reader = None;
+                    m.preview_due = Some(Instant::now());
+                }
+                m.select_after = None;
+            } else if t.elapsed() > Duration::from_secs(30) {
+                m.select_after = None;
+            }
+        }
         if m.sel >= m.rows.len() {
             m.sel = m.rows.len().saturating_sub(1);
         }
@@ -639,6 +777,20 @@ impl App {
             }
         }
         self.rebuild_sidebar();
+    }
+
+    /// Show only messages with attachments (in whatever mailbox is open), or all again.
+    pub fn toggle_att_filter(&mut self) {
+        let Some(m) = self.mail.as_mut() else { return };
+        m.att_only = !m.att_only;
+        let on = m.att_only;
+        m.sel = 0;
+        m.offset = 0;
+        m.reader = None;
+        m.preview_due = Some(Instant::now());
+        self.reload_list(false);
+        let title = self.scope_title();
+        self.notify(if on { format!("Only messages with attachments in {title} — gA shows all") } else { format!("All messages in {title}") }, Level::Info);
     }
 
     pub fn set_scope(&mut self, s: Scope) {
@@ -829,17 +981,21 @@ impl App {
             rows.retain(|r| seen.insert(r.id));
         }
         let make_read = rows.iter().any(|r| !r.read);
+        self.push_undo(UndoOp::Read(rows.iter().map(|r| (r.clone(), r.read)).collect()));
         self.mark_read(&rows, make_read);
     }
 
     fn mark_read(&mut self, rows: &[MsgRow], read: bool) {
+        self.mark_read_as(rows, read, if read { "Marked read" } else { "Marked unread" });
+    }
+
+    fn mark_read_as(&mut self, rows: &[MsgRow], read: bool, label: &str) {
         let refs: Vec<MsgRef> = rows.iter().filter_map(|r| self.msg_ref(r, false)).collect();
         let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
         self.set_flags_optimistic(&ids, Some(read), None);
         if refs.is_empty() {
             return;
         }
-        let label = if read { "Marked read" } else { "Marked unread" };
         self.spawn_action(label, move || actions::set_read(&refs, read));
     }
 
@@ -850,10 +1006,104 @@ impl App {
         let rows = self.target_rows(false);
         let Some(first) = rows.first() else { return };
         let f = !first.flagged;
+        self.push_undo(UndoOp::Flag(rows.iter().map(|r| (r.clone(), r.flagged)).collect()));
+        self.set_flag(&rows, f, if f { "Flagged" } else { "Unflagged" });
+    }
+
+    fn set_flag(&mut self, rows: &[MsgRow], f: bool, label: &str) {
         let refs: Vec<MsgRef> = rows.iter().filter_map(|r| self.msg_ref(r, false)).collect();
         let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
         self.set_flags_optimistic(&ids, None, Some(f));
-        self.spawn_action(if f { "Flagged" } else { "Unflagged" }, move || actions::set_flag(&refs, f));
+        self.spawn_action(label, move || actions::set_flag(&refs, f));
+    }
+
+    fn push_undo(&mut self, op: UndoOp) {
+        self.undo.push(op);
+        if self.undo.len() > 50 {
+            self.undo.remove(0);
+        }
+    }
+
+    /// What a move of `rows` to (account name, path) can be undone with.
+    fn moved_items(&self, rows: &[MsgRow], to: &[(String, String)]) -> Vec<Moved> {
+        let Some(m) = self.mail.as_ref() else { return vec![] };
+        let mut out = Vec::new();
+        for r in rows {
+            let Some(mb) = self.mbox(r.mailbox) else { continue };
+            // where it showed (the Inbox for a Gmail message in All Mail)
+            let Some(from) = self.msg_ref(r, true) else { continue };
+            let Some((acct, path)) = to.iter().find(|(a, _)| a.is_empty() || *a == from.account || to.len() == 1).cloned() else { continue };
+            let dest = m.boxes.iter().find(|b| b.account == mb.account && b.path == path).or_else(|| m.boxes.iter().find(|b| b.path == path));
+            let Some(dest) = dest else { continue };
+            out.push(Moved { old_id: r.id, message_id: r.message_id, conversation: r.conversation, from: (from.account, from.mailbox), to: (acct, path, dest.id) });
+        }
+        out
+    }
+
+    /// `u`: take back the last delete, archive, move, flag or read change.
+    pub fn undo_last(&mut self) {
+        let Some(op) = self.undo.pop() else {
+            return self.notify("Nothing to undo", Level::Info);
+        };
+        match op {
+            UndoOp::Read(prev) => {
+                for state in [true, false] {
+                    let rows: Vec<MsgRow> = prev.iter().filter(|(_, s)| *s == state).map(|(r, _)| r.clone()).collect();
+                    if !rows.is_empty() {
+                        self.mark_read_as(&rows, state, "Undone: read / unread");
+                    }
+                }
+            }
+            UndoOp::Flag(prev) => {
+                for state in [true, false] {
+                    let rows: Vec<MsgRow> = prev.iter().filter(|(_, s)| *s == state).map(|(r, _)| r.clone()).collect();
+                    if !rows.is_empty() {
+                        self.set_flag(&rows, state, "Undone: flag");
+                    }
+                }
+            }
+            UndoOp::Moved { what, items } => {
+                if let Some(m) = self.mail.as_mut() {
+                    for it in &items {
+                        m.pending_removed.remove(&it.old_id);
+                    }
+                    m.select_after = items.first().map(|it| (it.message_id, it.conversation, Instant::now()));
+                }
+                let n = items.len();
+                let back = items.first().map(|i| i.from.1.rsplit('/').next().unwrap_or(&i.from.1).to_string()).unwrap_or_default();
+                let label = format!("Undone: {what} — {n} message{} back in {back}", if n == 1 { "" } else { "s" });
+                self.spawn_action(&label, move || {
+                    // The move may still be under way (Mail files the copy in a
+                    // moment): wait for each message to show up where it went.
+                    let c = db::open()?;
+                    let mut left = items;
+                    let mut done = 0;
+                    for _ in 0..80 {
+                        let mut wait = Vec::new();
+                        for it in left {
+                            match db::moved_copy(&c, it.message_id, it.old_id, it.to.2) {
+                                Some(id) => {
+                                    let r = MsgRef { id, account: it.to.0.clone(), mailbox: it.to.1.clone() };
+                                    actions::move_to(&[r], &it.from.0, &it.from.1)?;
+                                    done += 1;
+                                }
+                                None => wait.push(it),
+                            }
+                        }
+                        left = wait;
+                        if left.is_empty() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    if done == 0 {
+                        anyhow::bail!("couldn't find the message{} in {}", if left.len() == 1 { "" } else { "s" }, left[0].to.1);
+                    }
+                    Ok(done.to_string())
+                });
+            }
+        }
+        self.reload_list(false);
     }
 
     pub fn act_delete(&mut self) {
@@ -866,9 +1116,19 @@ impl App {
         }
         let refs: Vec<MsgRef> = rows.iter().filter_map(|r| self.msg_ref(r, false)).collect();
         let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        // each account's Trash, for undo
+        let trash: Vec<(String, String)> = rows
+            .iter()
+            .filter_map(|r| self.mbox(r.mailbox).map(|b| b.account.clone()))
+            .filter_map(|a| self.special_box(&a, &[Role::Trash]))
+            .collect();
+        let items = self.moved_items(&rows, &trash);
+        if !items.is_empty() {
+            self.push_undo(UndoOp::Moved { what: "delete".into(), items });
+        }
         self.remove_rows_optimistic(&ids);
         let n = refs.len();
-        self.spawn_action(&format!("Deleted {n} message{}", if n == 1 { "" } else { "s" }), move || actions::delete(&refs));
+        self.spawn_action(&format!("Deleted {n} message{} — u to undo", if n == 1 { "" } else { "s" }), move || actions::delete(&refs));
     }
 
     fn special_box(&self, account: &str, roles: &[Role]) -> Option<(String, String)> {
@@ -924,8 +1184,16 @@ impl App {
             self.notify("Nothing to move", Level::Info);
             return;
         }
+        let moved: Vec<MsgRow> = rows.iter().filter(|r| ids.contains(&r.id)).cloned().collect();
+        let dests: Vec<(String, String)> = jobs.iter().map(|j| (j.1.clone(), j.2.clone())).collect();
+        let items = self.moved_items(&moved, &dests);
+        if !items.is_empty() {
+            let what = if label == "Archived" { "archive" } else { "move to Junk" };
+            self.push_undo(UndoOp::Moved { what: what.into(), items });
+        }
         self.remove_rows_optimistic(&ids);
-        self.spawn_action(label, move || {
+        let label = format!("{label} — u to undo");
+        self.spawn_action(&label, move || {
             let mut n = 0;
             for (refs, acct, path) in jobs {
                 actions::move_to(&refs, &acct, &path)?;
@@ -962,8 +1230,12 @@ impl App {
         let rows = self.target_rows(true);
         let refs: Vec<MsgRef> = rows.iter().filter_map(|r| self.msg_ref(r, true)).collect();
         let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let items = self.moved_items(&rows, &[(account.clone(), path.clone())]);
+        if !items.is_empty() {
+            self.push_undo(UndoOp::Moved { what: "move".into(), items });
+        }
         self.remove_rows_optimistic(&ids);
-        let label = format!("Moved to {}", path.rsplit('/').next().unwrap_or(&path));
+        let label = format!("Moved to {} — u to undo", path.rsplit('/').next().unwrap_or(&path));
         self.spawn_action(&label, move || actions::move_to(&refs, &account, &path));
     }
 
@@ -996,41 +1268,257 @@ impl App {
         }
     }
 
-    pub fn open_attachments(&mut self) {
-        let Some(row) = self.target_rows(false).into_iter().next() else { return };
-        let Some(p) = self.load_body_sync(&row) else { return };
-        if p.attachments.is_empty() {
-            self.notify("No attachments", Level::Info);
-            return;
+    /// Open a link from a message: web links in the browser, mail links as
+    /// a new draft in termpost.
+    pub fn open_link(&mut self, url: &str) {
+        let u = url.trim();
+        if let Some((id, idx)) = attachment_ref(u) {
+            return self.open_attachment(id, idx);
         }
-        let items = p
-            .attachments
+        if u.len() > 7 && u[..7].eq_ignore_ascii_case("mailto:") {
+            let addr = util::percent_decode(u[7..].split('?').next().unwrap_or(""), false);
+            return self.compose_new(&addr);
+        }
+        let lower = u.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return self.notify("Only web and mail links can be opened", Level::Warn);
+        }
+        if crate::demo::active() {
+            return self.notify(format!("Would open {}", util::link_display(u)), Level::Info);
+        }
+        match std::process::Command::new("open").arg(u).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+            Ok(_) => self.notify(format!("Opened {}", util::trunc(&util::link_display(u), 70)), Level::Info),
+            Err(e) => self.notify(format!("Can't open the link: {e}"), Level::Error),
+        }
+    }
+
+    fn reader_mut(&mut self) -> Option<&mut Reader> {
+        self.mail.as_mut().and_then(|m| m.reader.as_mut())
+    }
+
+    fn selected_link(&self) -> Option<String> {
+        let r = self.mail.as_ref()?.reader.as_ref()?;
+        r.links.get(r.link_sel?).map(|l| l.0.clone())
+    }
+
+    /// Tab / S-Tab in the reader: choose the next or previous link.
+    fn link_step(&mut self, d: i64) {
+        let Some(r) = self.reader_mut() else { return };
+        let n = r.links.len();
+        if n == 0 {
+            return self.notify("No links in this conversation", Level::Info);
+        }
+        let next = match r.link_sel {
+            // start from the first link on screen
+            None => match r.hits.iter().min_by_key(|h| (h.2, h.0)) {
+                Some(h) if d > 0 => h.3,
+                _ if d > 0 => 0,
+                _ => r.hits.iter().max_by_key(|h| (h.2, h.0)).map(|h| h.3).unwrap_or(n - 1),
+            },
+            Some(i) => (i as i64 + d).rem_euclid(n as i64) as usize,
+        };
+        r.link_sel = Some(next);
+        r.link_follow = true;
+        let (url, text) = r.links[next].clone();
+        if attachment_ref(&url).is_some() {
+            let ic = self.icons.get("attach");
+            return self.notify(format!("{}/{}  {ic} {}   ⏎ open · D save to Downloads", next + 1, n, util::trunc(&text, 60)), Level::Info);
+        }
+        self.notify(format!("{}/{}  {}   ⏎ open · Y copy · gl all links", next + 1, n, util::trunc(&util::link_display(&url), 80)), Level::Info);
+    }
+
+    fn copy_link(&mut self) {
+        let Some(u) = self.selected_link().filter(|u| attachment_ref(u).is_none()) else {
+            return self.notify("Choose a link first: Tab moves between links", Level::Info);
+        };
+        let ok = std::process::Command::new("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                use std::io::Write;
+                c.stdin.take().unwrap().write_all(u.as_bytes())?;
+                c.wait()
+            })
+            .is_ok();
+        if ok {
+            self.notify(format!("Copied {}", util::trunc(&util::link_display(&u), 70)), Level::Ok);
+        }
+    }
+
+    /// `gl`: every link in the open conversation, to pick one.
+    fn open_link_picker(&mut self) {
+        let Some(r) = self.mail.as_ref().and_then(|m| m.reader.as_ref()) else {
+            return self.notify("Open a message first", Level::Info);
+        };
+        if r.links.iter().all(|(u, _)| attachment_ref(u).is_some()) {
+            return self.notify("No links in this conversation", Level::Info);
+        }
+        let icon = self.icons.get("link");
+        let sel = r.link_sel.and_then(|g| r.links.get(g)).filter(|(u, _)| attachment_ref(u).is_none()).and_then(|(u, _)| r.links.iter().filter(|(x, _)| attachment_ref(x).is_none()).position(|(x, _)| x == u));
+        let items = r
+            .links
             .iter()
-            .enumerate()
-            .map(|(i, a)| PickItem {
+            .filter(|(u, _)| attachment_ref(u).is_none())
+            .map(|(u, text)| {
+                let shown = util::link_display(u);
+                PickItem {
+                    label: if text.trim().is_empty() { shown.clone() } else { text.clone() },
+                    detail: shown,
+                    icon,
+                    value: PickValue::Link(u.clone()),
+                    checked: None,
+                }
+            })
+            .collect();
+        self.popup = Popup::Picker(Picker { title: "Open link".into(), items, query: String::new(), sel: sel.unwrap_or(0), sticky: false });
+    }
+
+    /// Attachments of the open conversation (or the selected message):
+    /// (message id, attachment, sender, date), in reading order.
+    fn conversation_attachments(&mut self) -> Vec<(i64, msg::Attachment, String, i64)> {
+        let rows: Vec<MsgRow> = match self.mail.as_ref().and_then(|m| m.reader.as_ref()) {
+            Some(r) if self.focus == Focus::Reader || self.target_rows(false).first().map(|t| r.rows.iter().any(|x| x.id == t.id)).unwrap_or(false) => r.rows.clone(),
+            _ => self.target_rows(false).into_iter().take(1).collect(),
+        };
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(p) = self.load_body_sync(&row) {
+                for a in p.attachments {
+                    out.push((row.id, a, row.from_display().to_string(), row.date));
+                }
+            }
+        }
+        out
+    }
+
+    /// `A`: the conversation's attachments; ⏎ opens one, ^S saves it.
+    pub fn open_attachments(&mut self) {
+        let atts = self.conversation_attachments();
+        if atts.is_empty() {
+            return self.notify("No attachments", Level::Info);
+        }
+        let icon = self.icons.get("attach");
+        let mut items: Vec<PickItem> = atts
+            .iter()
+            .map(|(id, a, who, date)| PickItem {
                 label: a.name.clone(),
-                detail: format!("{}  {}", util::human_size(a.size as u64), a.mime),
-                icon: self.icons.get("attach"),
-                value: PickValue::Attachment(row.id, i),
+                detail: format!("{} · {} · {}", util::att_size(a.size), util::trunc(who, 24), util::list_date(*date)),
+                icon,
+                value: PickValue::Attachment(*id, a.index),
                 checked: None,
             })
             .collect();
-        self.popup = Popup::Picker(Picker { title: "Open attachment".into(), items, query: String::new(), sel: 0, sticky: false });
+        if atts.len() > 1 {
+            items.push(PickItem {
+                label: format!("Save all {} to Downloads", atts.len()),
+                detail: util::home_short(&msg::downloads_dir(&self.cfg)),
+                icon: self.icons.get("download"),
+                value: PickValue::SaveAttachments(atts.iter().map(|(id, a, ..)| (*id, a.index)).collect()),
+                checked: None,
+            });
+        }
+        self.popup = Popup::Picker(Picker { title: "Attachments  ⏎ open · ^S save to Downloads".into(), items, query: String::new(), sel: 0, sticky: false });
+    }
+
+    fn attachment(&mut self, id: i64, idx: usize) -> Option<(msg::Attachment, db::Mailbox)> {
+        let m = self.mail.as_ref()?;
+        let row = db::load_row(&m.conn, id).ok()?;
+        let p = self.load_body_sync(&row)?;
+        let att = p.attachments.into_iter().find(|a| a.index == idx)?;
+        let mb = self.mbox(row.mailbox).cloned()?;
+        Some((att, mb))
     }
 
     fn open_attachment(&mut self, id: i64, idx: usize) {
-        let Some(m) = self.mail.as_ref() else { return };
-        let Some(Some(p)) = m.bodies.get(&id).cloned() else { return };
-        let Some(att) = p.attachments.get(idx).cloned() else { return };
-        let Ok(row) = db::load_row(&m.conn, id) else { return };
-        let Some(mb) = self.mbox(row.mailbox).cloned() else { return };
+        let Some((att, mb)) = self.attachment(id, idx) else { return };
+        if crate::demo::active() {
+            return self.notify(format!("Would open {}", att.name), Level::Info);
+        }
         match msg::materialize_attachment(id, &mb, &att) {
             Some(path) => {
                 let _ = actions::open_path(&path);
                 self.notify(format!("Opened {}", att.name), Level::Info);
             }
-            None => self.notify("Attachment not downloaded — press O to open the message in Mail", Level::Warn),
+            // not downloaded yet: Mail fetches it in the background
+            None => {
+                let Some(r) = self.mail_ref(id) else { return };
+                let dir = crate::config::cache_dir().join("attachments").join(id.to_string());
+                let name = att.name.clone();
+                self.notify(format!("Downloading {name}…"), Level::Info);
+                self.spawn_action(&format!("Opened {name}"), move || {
+                    std::fs::create_dir_all(&dir)?;
+                    let dest = msg::free_path(&dir, &name, None);
+                    actions::save_attachment_via_mail(&r, &name, &dest)?;
+                    actions::open_path(&dest)?;
+                    Ok(String::new())
+                });
+            }
         }
+    }
+
+    fn mail_ref(&mut self, id: i64) -> Option<MsgRef> {
+        if !self.ensure_accounts() {
+            return None;
+        }
+        let row = db::load_row(&self.mail.as_ref()?.conn, id).ok()?;
+        let r = self.msg_ref(&row, false);
+        if r.is_none() {
+            self.notify("Can't find that message in Mail.app", Level::Error);
+        }
+        r
+    }
+
+    /// Save attachments to the downloads folder and say where they went.
+    fn save_attachments(&mut self, which: &[(i64, usize)]) {
+        let dir = msg::downloads_dir(&self.cfg);
+        let (mut saved, mut failed): (Vec<PathBuf>, Vec<String>) = (vec![], vec![]);
+        // attachments Mail hasn't downloaded: it fetches them in the background
+        let mut fetch: Vec<(MsgRef, String)> = vec![];
+        for &(id, idx) in which {
+            let Some((att, mb)) = self.attachment(id, idx) else { continue };
+            if msg::materialize_attachment(id, &mb, &att).is_none() && !crate::demo::active() {
+                match self.mail_ref(id) {
+                    Some(r) => fetch.push((r, att.name.clone())),
+                    None => return,
+                }
+                continue;
+            }
+            match msg::save_attachment(id, &mb, &att, &dir) {
+                Ok(p) => saved.push(p),
+                Err(e) => failed.push(format!("{e:#}")),
+            }
+        }
+        let place = util::home_short(&dir);
+        if !fetch.is_empty() {
+            let n = fetch.len() + saved.len();
+            let label = if n == 1 { format!("Saved {} to {place}", fetch[0].1) } else { format!("Saved {n} attachments to {place}") };
+            let dir = dir.clone();
+            self.notify(format!("Downloading {} from the server…", if fetch.len() == 1 { fetch[0].1.clone() } else { format!("{} attachments", fetch.len()) }), Level::Info);
+            return self.spawn_action(&label, move || {
+                std::fs::create_dir_all(&dir)?;
+                for (r, name) in fetch {
+                    let dest = msg::free_path(&dir, &name, None);
+                    actions::save_attachment_via_mail(&r, &name, &dest)?;
+                }
+                Ok(String::new())
+            });
+        }
+        match (saved.as_slice(), failed.first()) {
+            ([], Some(e)) => self.notify(e.clone(), Level::Warn),
+            ([], None) => self.notify("No attachments", Level::Info),
+            ([one], None) => self.notify(format!("Saved {} to {place}", one.file_name().unwrap_or_default().to_string_lossy()), Level::Ok),
+            (many, None) => self.notify(format!("Saved {} attachments to {place}", many.len()), Level::Ok),
+            (some, Some(e)) => self.notify(format!("Saved {} to {place}; {} not: {e}", some.len(), failed.len()), Level::Warn),
+        }
+    }
+
+    /// `D`: save the chosen attachment, or every attachment in the conversation.
+    fn save_attachments_key(&mut self) {
+        if let Some((id, idx)) = self.selected_link().as_deref().and_then(attachment_ref) {
+            return self.save_attachments(&[(id, idx)]);
+        }
+        let all: Vec<(i64, usize)> = self.conversation_attachments().iter().map(|(id, a, ..)| (*id, a.index)).collect();
+        self.save_attachments(&all);
     }
 
     pub fn check_mail(&mut self) {
@@ -1106,10 +1594,15 @@ impl App {
             total_lines: 0,
             height: 20,
             follow_focus: focus != 0,
+            links: vec![],
+            link_sel: None,
+            link_follow: false,
+            hits: vec![],
+            saves: vec![],
         });
-        // newest few first so the top card appears instantly
-        let first: Vec<MsgRow> = rows.iter().take(12).cloned().collect();
-        self.request_bodies(&first);
+        // all of them (newest first, so the top card appears at once): the
+        // attachment list and links span the whole conversation
+        self.request_bodies(&rows);
         self.dirty = true;
     }
 
@@ -1151,7 +1644,7 @@ impl App {
         t.to = compose::parse_list(to);
         t.signature = self.signature_for(&t.from);
         match compose::write_draft(t) {
-            Ok(d) => self.editor_job = Some(EditorJob::Mail(d)),
+            Ok(d) => self.open_editor(EditorJob::Mail(d)),
             Err(e) => self.notify(format!("{e:#}"), Level::Error),
         }
     }
@@ -1181,7 +1674,7 @@ impl App {
                 if kind == "forward" {
                     d.cursor_line = 2;
                 }
-                self.editor_job = Some(EditorJob::Mail(d));
+                self.open_editor(EditorJob::Mail(d));
             }
             Err(e) => self.notify(format!("{e:#}"), Level::Error),
         }
@@ -1245,7 +1738,7 @@ impl App {
     pub fn open_drafts_picker(&mut self) {
         let mut items: Vec<PickItem> = compose::list_drafts()
             .into_iter()
-            .map(|(p, subj, to)| PickItem {
+            .map(|(p, subj, to, _)| PickItem {
                 label: if subj.is_empty() { "(no subject)".into() } else { subj },
                 detail: format!("termpost · {to}"),
                 icon: self.icons.get("drafts"),
@@ -1293,7 +1786,7 @@ impl App {
         let sigs = actions::mail_signatures();
         match self.ctx().map(|c| c.import_mail_draft(&row, &sigs)) {
             Some(Ok(t)) => match compose::write_draft(t) {
-                Ok(d) => self.editor_job = Some(EditorJob::Mail(d)),
+                Ok(d) => self.open_editor(EditorJob::Mail(d)),
                 Err(e) => self.notify(format!("{e:#}"), Level::Error),
             },
             Some(Err(e)) => self.notify(format!("Can't open draft: {e:#}"), Level::Error),
@@ -1309,7 +1802,7 @@ impl App {
                     self.notify("Editor exited with an error — draft kept", Level::Warn);
                     return;
                 }
-                if compose::unchanged(&d) && d.meta.kind == "new" && d.meta.mail_draft.is_none() {
+                if d.fresh && compose::unchanged(&d) && d.meta.kind == "new" && d.meta.mail_draft.is_none() {
                     compose::discard(&d.path);
                     self.notify("Draft discarded (no changes)", Level::Info);
                     return;
@@ -1339,6 +1832,205 @@ impl App {
                 }
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Compose pane
+
+    /// Open a draft for writing: in the compose pane, or the external editor.
+    pub fn open_editor(&mut self, job: EditorJob) {
+        if !self.cfg.inline_editor {
+            self.editor_job = Some(job);
+            return;
+        }
+        if let Some(c) = &self.composer {
+            if c.ed.modified() || c.job.path() == job.path() {
+                self.focus = Focus::Compose;
+                if c.job.path() != job.path() {
+                    self.notify("Finish the open draft first: :w saves it, :wq sends, :q! closes", Level::Warn);
+                    discard_unused(job);
+                }
+                return;
+            }
+            self.close_composer(false);
+        }
+        let text = compose::read_text(job.path()).unwrap_or_default();
+        let mut ed = Editor::new(&text);
+        let insert = match &job {
+            EditorJob::Mail(d) => {
+                ed.set_cursor(d.cursor_line.saturating_sub(1), usize::MAX);
+                let addrs = self.completion_addresses();
+                for k in ["to", "cc", "bcc"] {
+                    ed.completers.insert(k.into(), Completer { items: addrs.clone(), list: true, paths: false });
+                }
+                let froms: Vec<String> = self
+                    .mail
+                    .as_ref()
+                    .map(|m| m.accounts.iter().flat_map(|a| a.emails.iter().map(|e| compose::fmt_addr(&a.full_name, e))).collect())
+                    .unwrap_or_default();
+                ed.completers.insert("from".into(), Completer { items: froms, list: false, paths: false });
+                ed.completers.insert("attach".into(), Completer { items: vec![], list: true, paths: true });
+                // mail opens in Normal mode, like vim, unless the user asks otherwise
+                d.fresh && self.cfg.compose_insert
+            }
+            EditorJob::Event(d) => {
+                ed.set_cursor(0, usize::MAX);
+                let cals: Vec<String> = self.cal.calendars.iter().filter(|c| c.writable).map(cal::template::cal_label).collect();
+                ed.completers.insert("calendar".into(), Completer { items: cals, list: false, paths: false });
+                ed.completers.insert("all-day".into(), Completer { items: vec!["yes".into(), "no".into()], list: false, paths: false });
+                d.editing.is_none()
+            }
+        };
+        if insert {
+            ed.start_insert_at_eol();
+        }
+        let return_focus = if self.focus == Focus::Compose { Focus::List } else { self.focus };
+        self.composer = Some(Composer { ed, job, return_focus });
+        self.focus = Focus::Compose;
+        if self.layout == Layout::Cal && matches!(self.composer.as_ref().map(|c| &c.job), Some(EditorJob::Mail(_))) && self.mail.is_none() {
+            self.init_mail();
+        }
+        self.dirty = true;
+    }
+
+    fn completion_addresses(&mut self) -> Vec<String> {
+        if let Some((at, v)) = &self.addr_cache {
+            if at.elapsed() < Duration::from_secs(600) {
+                return v.clone();
+            }
+        }
+        let v: Vec<String> = self
+            .mail
+            .as_ref()
+            .map(|m| db::address_book(&m.conn).into_iter().map(|(a, n)| compose::fmt_addr(&n, &a)).collect())
+            .unwrap_or_default();
+        self.addr_cache = Some((Instant::now(), v.clone()));
+        v
+    }
+
+    fn composer_restore_focus(&mut self, f: Focus) {
+        if self.focus != Focus::Compose {
+            return;
+        }
+        self.focus = match (self.layout, f) {
+            (Layout::Cal, _) => Focus::Cal,
+            (Layout::Mail, Focus::Cal) => self.last_mail_focus,
+            (_, Focus::Compose) => Focus::List,
+            (_, f) => f,
+        };
+    }
+
+    /// Close the pane. A fresh draft that was never changed is thrown away;
+    /// anything saved stays in the drafts folder.
+    fn close_composer(&mut self, say: bool) {
+        let Some(c) = self.composer.take() else { return };
+        self.composer_restore_focus(c.return_focus);
+        match c.job {
+            EditorJob::Mail(d) => {
+                if d.fresh && compose::unchanged(&d) {
+                    compose::discard(&d.path);
+                    if say {
+                        self.notify("Draft discarded", Level::Info);
+                    }
+                } else if say {
+                    self.notify("Draft saved: <Space>d to resume it", Level::Info);
+                }
+            }
+            EditorJob::Event(d) => {
+                let _ = std::fs::remove_file(&d.path);
+                if say {
+                    self.notify("Event not saved", Level::Info);
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn save_composer(&mut self) -> bool {
+        let Some(c) = self.composer.as_mut() else { return false };
+        match std::fs::write(c.job.path(), c.ed.text()) {
+            Ok(()) => {
+                c.ed.mark_saved();
+                true
+            }
+            Err(e) => {
+                self.notify(format!("Can't save: {e}"), Level::Error);
+                false
+            }
+        }
+    }
+
+    /// Keep unsaved writing when termpost quits.
+    pub fn save_composer_on_exit(&mut self) {
+        if self.composer.as_ref().map(|c| c.ed.modified() && matches!(c.job, EditorJob::Mail(_))).unwrap_or(false) {
+            self.save_composer();
+        }
+    }
+
+    fn composer_ex(&mut self, ex: Ex) {
+        match ex {
+            Ex::Write => {
+                if self.save_composer() {
+                    let mail = matches!(self.composer.as_ref().map(|c| &c.job), Some(EditorJob::Mail(_)));
+                    self.notify(if mail { "Draft saved — :wq to send" } else { "Saved — :wq to add it to the calendar" }, Level::Ok);
+                }
+            }
+            Ex::WriteQuit => {
+                if !self.save_composer() {
+                    return;
+                }
+                let Some(c) = self.composer.take() else { return };
+                self.composer_restore_focus(c.return_focus);
+                self.editor_done(c.job, true);
+            }
+            Ex::Quit | Ex::QuitForce => self.close_composer(true),
+            Ex::Reload => {
+                if let Some(c) = self.composer.as_mut() {
+                    let text = compose::read_text(c.job.path()).unwrap_or_default();
+                    let (y, x) = (c.ed.cur.y, c.ed.cur.x);
+                    let completers = std::mem::take(&mut c.ed.completers);
+                    c.ed = Editor::new(&text);
+                    c.ed.completers = completers;
+                    c.ed.set_cursor(y, x);
+                }
+            }
+            Ex::External => {
+                if !self.save_composer() {
+                    return;
+                }
+                let Some(c) = self.composer.take() else { return };
+                self.composer_restore_focus(c.return_focus);
+                let mut job = c.job;
+                if let EditorJob::Mail(d) = &mut job {
+                    d.cursor_line = c.ed.cur.y + 1;
+                }
+                self.editor_job = Some(job);
+            }
+            Ex::App(cmd) => self.run_command(&cmd),
+        }
+        self.dirty = true;
+    }
+
+    /// Bracketed paste: into the compose pane, a prompt, or a picker.
+    pub fn on_paste(&mut self, s: String) {
+        self.dirty = true;
+        if self.mode != Mode::Normal {
+            self.input.push_str(&s.replace(['\n', '\r'], " "));
+            self.live_search();
+        } else if let Popup::Picker(p) = &mut self.popup {
+            p.query.push_str(s.lines().next().unwrap_or(""));
+            p.sel = 0;
+        } else if self.focus == Focus::Compose {
+            if let Some(c) = self.composer.as_mut() {
+                c.ed.paste(&s);
+            }
+        }
+    }
+
+    /// Terminal cursor shape for the compose pane (None = hidden).
+    pub fn cursor_shape(&self) -> Option<VMode> {
+        let c = self.composer.as_ref()?;
+        (self.focus == Focus::Compose && matches!(self.popup, Popup::None) && self.mode == Mode::Normal).then_some(c.ed.mode)
     }
 
     fn send_draft(&mut self, d: Draft, visible: bool) {
@@ -1389,7 +2081,7 @@ impl App {
                 self.notify("Send cancelled — draft reopened", Level::Ok);
                 if let Some(p) = q.draft.filter(|p| p.exists()) {
                     if let Ok(d) = compose::load_draft(&p) {
-                        self.editor_job = Some(EditorJob::Mail(d));
+                        self.open_editor(EditorJob::Mail(d));
                     }
                 }
             }
@@ -1662,7 +2354,7 @@ impl App {
             (s, s + 3600)
         };
         match cal::template::write(None, s, e, all_day, &cal, title, notes, &self.cal.calendars) {
-            Ok(d) => self.editor_job = Some(EditorJob::Event(d)),
+            Ok(d) => self.open_editor(EditorJob::Event(d)),
             Err(e) => self.notify(format!("{e:#}"), Level::Error),
         }
     }
@@ -1677,7 +2369,7 @@ impl App {
             self.notify("Editing this occurrence only", Level::Info);
         }
         match cal::template::write(Some(&ev), 0, 0, false, &cal, "", "", &self.cal.calendars) {
-            Ok(d) => self.editor_job = Some(EditorJob::Event(d)),
+            Ok(d) => self.open_editor(EditorJob::Event(d)),
             Err(e) => self.notify(format!("{e:#}"), Level::Error),
         }
     }
@@ -1833,8 +2525,7 @@ impl App {
                                         r.focus = f.min(rows.len().saturating_sub(1));
                                         r.scroll = s;
                                     }
-                                    let first: Vec<MsgRow> = rows.into_iter().take(12).collect();
-                                    self.request_bodies(&first);
+                                    self.request_bodies(&rows);
                                 }
                             }
                         }
@@ -1923,7 +2614,12 @@ impl App {
             _ => 0,
         };
         if dir != 0 {
-            if inside(self.rects.list) {
+            if inside(self.rects.compose) {
+                self.focus = Focus::Compose;
+                if let Some(c) = self.composer.as_mut() {
+                    c.ed.scroll_by(dir * 3);
+                }
+            } else if inside(self.rects.list) {
                 self.focus = Focus::List;
                 self.move_list(dir * 3);
             } else if inside(self.rects.reader) {
@@ -1946,7 +2642,15 @@ impl App {
             return;
         }
         if let MouseEventKind::Down(MouseButton::Left) = ev.kind {
-            if inside(self.rects.list) {
+            if inside(self.rects.compose) {
+                self.focus = Focus::Compose;
+                let tr = self.rects.compose_text;
+                if let Some(c) = self.composer.as_mut() {
+                    if inside(tr) {
+                        c.ed.click((y - tr.y) as usize, (x - tr.x) as usize);
+                    }
+                }
+            } else if inside(self.rects.list) {
                 self.focus = Focus::List;
                 let rh = if self.cfg.list_density == "compact" { 1 } else { 4 };
                 let row = (y - self.rects.list.y).saturating_sub(1) as usize / rh;
@@ -1961,13 +2665,33 @@ impl App {
             } else if inside(self.rects.sidebar) {
                 let i = (y - self.rects.sidebar.y) as usize;
                 if let Some(m) = self.mail.as_mut() {
-                    if let Some(SideItem { kind: SideKind::Scope(s), .. }) = m.sidebar.get(i).cloned() {
-                        m.side_sel = i;
-                        self.set_scope(s);
+                    match m.sidebar.get(i).map(|s| s.kind.clone()) {
+                        Some(SideKind::Scope(s)) => {
+                            m.side_sel = i;
+                            self.set_scope(s);
+                        }
+                        Some(SideKind::AttFilter) => {
+                            m.side_sel = i;
+                            self.toggle_att_filter();
+                        }
+                        _ => {}
                     }
                 }
             } else if inside(self.rects.reader) {
                 self.focus = Focus::Reader;
+                let save = self.mail.as_ref().and_then(|m| m.reader.as_ref()).and_then(|r| r.saves.iter().find(|h| ev.row == h.2 && ev.column >= h.0 && ev.column < h.1).map(|h| (h.3, h.4)));
+                if let Some(which) = save {
+                    self.save_attachments(&[which]);
+                    self.dirty = true;
+                    return;
+                }
+                let hit = self.mail.as_ref().and_then(|m| m.reader.as_ref()).and_then(|r| r.hits.iter().find(|h| ev.row == h.2 && ev.column >= h.0 && ev.column < h.1).map(|h| (h.3, r.links.get(h.3).map(|l| l.0.clone()))));
+                if let Some((i, Some(url))) = hit {
+                    if let Some(r) = self.reader_mut() {
+                        r.link_sel = Some(i);
+                    }
+                    self.open_link(&url);
+                }
             } else if inside(self.rects.cal) {
                 self.focus = Focus::Cal;
             }
@@ -1990,6 +2714,22 @@ impl App {
             self.on_popup_key(&key);
             self.preview_theme();
             return;
+        }
+        if self.focus == Focus::Compose && self.pending.is_empty() {
+            let Some(c) = self.composer.as_mut() else {
+                self.focus = Focus::List;
+                return;
+            };
+            let r = c.ed.key(&key);
+            if let Some((m, err)) = c.ed.msg.take() {
+                self.notify(m, if err { Level::Error } else { Level::Info });
+            }
+            match r {
+                Resp::Handled => return,
+                Resp::Ex(ex) => return self.composer_ex(ex),
+                // leader, pane moves: the app's keys
+                Resp::Unhandled => {}
+            }
         }
         if key == "u" && self.pending.is_empty() && self.outbox_watch.iter().any(|w| !w.sending) && self.undo_send() {
             return;
@@ -2027,6 +2767,7 @@ impl App {
         }
         match self.focus {
             Focus::Cal => self.cal_key(&seq),
+            Focus::Compose => {}
             _ => self.mail_key(&seq, count),
         }
     }
@@ -2043,7 +2784,7 @@ impl App {
             "<C-w>v" | "<Space>s" | "<Space>|" => self.set_layout(Layout::Split),
             "<C-w>o" | "<C-w>q" => self.set_layout(if self.focus == Focus::Cal { Layout::Cal } else { Layout::Mail }),
             "<Space>m" => self.set_layout(Layout::Mail),
-            "<Space>k" => self.set_layout(Layout::Cal),
+            "<Space>k" | "<Space>c" => self.set_layout(Layout::Cal),
             "gt" => {
                 let next = match self.layout {
                     Layout::Mail => Layout::Cal,
@@ -2075,7 +2816,7 @@ impl App {
                     }
                 }
             }
-            "<Space>c" => {
+            "<Space>w" => {
                 if self.mail.is_none() {
                     self.init_mail();
                 }
@@ -2142,19 +2883,16 @@ impl App {
     /// Move focus across panes, like <C-w>h / <C-w>l in Neovim.
     fn focus_dir(&mut self, dir: i32) {
         let mut panes = Vec::new();
-        if self.layout != Layout::Cal {
-            if self.rects.sidebar.width > 0 {
-                panes.push(Focus::Sidebar);
+        for (r, f) in [
+            (self.rects.sidebar, Focus::Sidebar),
+            (self.rects.list, Focus::List),
+            (self.rects.reader, Focus::Reader),
+            (self.rects.cal, Focus::Cal),
+            (self.rects.compose, Focus::Compose),
+        ] {
+            if r.width > 0 {
+                panes.push(f);
             }
-            if self.rects.list.width > 0 {
-                panes.push(Focus::List);
-            }
-            if self.rects.reader.width > 0 {
-                panes.push(Focus::Reader);
-            }
-        }
-        if self.layout != Layout::Mail {
-            panes.push(Focus::Cal);
         }
         if panes.is_empty() {
             return;
@@ -2166,7 +2904,7 @@ impl App {
         if f == Focus::Reader {
             self.open_reader();
         }
-        if f != Focus::Cal {
+        if !matches!(f, Focus::Cal | Focus::Compose) {
             self.last_mail_focus = f;
         }
         self.focus = f;
@@ -2186,6 +2924,7 @@ impl App {
                     value: PickValue::Scope(sc.clone()),
                     checked: None,
                 }),
+                SideKind::AttFilter => {}
             }
         }
         self.popup = Popup::Picker(Picker { title: "Go to mailbox".into(), items, query: String::new(), sel: 0, sticky: false });
@@ -2216,7 +2955,7 @@ impl App {
             if i < 0 || i >= n {
                 return;
             }
-            if matches!(m.sidebar[i as usize].kind, SideKind::Scope(_)) {
+            if !matches!(m.sidebar[i as usize].kind, SideKind::Header) {
                 break;
             }
         }
@@ -2245,16 +2984,27 @@ impl App {
             "r" => return self.compose_reply("reply"),
             "R" | "a" => return self.compose_reply("replyall"),
             "f" => return self.compose_reply("forward"),
-            "c" | "<Space>c" => return self.compose_new(""),
+            // w: write a message;  c: the calendar
+            "w" => return self.compose_new(""),
+            "c" => return self.set_layout(Layout::Cal),
+            "gA" => return self.toggle_att_filter(),
             "e" | "y" => return self.act_archive(),
             "dd" | "#" | "<Del>" => return self.act_delete(),
             "s" | "*" => return self.act_toggle_flag(),
-            "u" | "U" => return self.act_toggle_read(),
+            "u" => return self.undo_last(),
+            "U" => return self.act_toggle_read(),
             "!" => return self.act_junk(),
             "m" => return self.open_move_picker(),
             "O" => return self.open_in_mail(),
-            "gx" => return self.open_html(),
+            "gx" => {
+                return match self.selected_link() {
+                    Some(u) if self.focus == Focus::Reader => self.open_link(&u),
+                    _ => self.open_html(),
+                };
+            }
+            "gl" => return self.open_link_picker(),
             "A" => return self.open_attachments(),
+            "D" => return self.save_attachments_key(),
             "ga" => return self.event_from_mail(),
             "gi" => return self.set_scope(Scope::AllInboxes),
             "gu" => return self.set_scope(Scope::Unread),
@@ -2295,9 +3045,13 @@ impl App {
                 "k" | "<Up>" => self.move_sidebar(-c),
                 "<CR>" | "l" | "o" => {
                     if let Some(m) = self.mail.as_ref() {
-                        if let Some(SideItem { kind: SideKind::Scope(s), .. }) = m.sidebar.get(m.side_sel).cloned() {
-                            self.set_scope(s);
-                            self.focus = Focus::List;
+                        match m.sidebar.get(m.side_sel).map(|s| s.kind.clone()) {
+                            Some(SideKind::Scope(s)) => {
+                                self.set_scope(s);
+                                self.focus = Focus::List;
+                            }
+                            Some(SideKind::AttFilter) => self.toggle_att_filter(),
+                            _ => {}
                         }
                     }
                 }
@@ -2382,8 +3136,20 @@ impl App {
                 }
                 "gg" => self.scroll_reader(-1_000_000),
                 "G" => self.scroll_reader(1_000_000),
-                "J" | "]]" | "<Tab>" => self.reader_focus(1),
-                "K" | "[[" | "<S-Tab>" => self.reader_focus(-1),
+                "J" | "]]" => self.reader_focus(1),
+                "K" | "[[" => self.reader_focus(-1),
+                "<Tab>" => self.link_step(1),
+                "<S-Tab>" => self.link_step(-1),
+                "Y" => self.copy_link(),
+                "<CR>" | "o" if self.selected_link().is_some() => {
+                    let u = self.selected_link().unwrap_or_default();
+                    self.open_link(&u);
+                }
+                "<Esc>" if self.selected_link().is_some() => {
+                    if let Some(r) = self.reader_mut() {
+                        r.link_sel = None;
+                    }
+                }
                 "za" | "zo" | "zc" | "<CR>" => {
                     if let Some(r) = self.mail.as_mut().and_then(|m| m.reader.as_mut()) {
                         if let Some(row) = r.rows.get(r.focus) {
@@ -2408,7 +3174,7 @@ impl App {
                 }
                 _ => {}
             },
-            Focus::Cal => {}
+            Focus::Cal | Focus::Compose => {}
         }
     }
 
@@ -2512,7 +3278,8 @@ impl App {
             }
             "<Tab>" | "]e" | "n" => self.cycle_event(1),
             "<S-Tab>" | "[e" | "N" => self.cycle_event(-1),
-            "o" | "a" | "c" => self.new_event(false, "", ""),
+            "o" | "a" => self.new_event(false, "", ""),
+            "c" => self.set_layout(Layout::Cal),
             "O" => self.new_event(true, "", ""),
             "<CR>" | "K" | "i" => {
                 if view == CalView::Agenda {
@@ -2610,7 +3377,8 @@ impl App {
                     "e" => {
                         let mut d = d;
                         d.original = compose::read_text(&d.path).unwrap_or_default();
-                        self.editor_job = Some(EditorJob::Mail(d));
+                        d.fresh = false;
+                        self.open_editor(EditorJob::Mail(d));
                     }
                     "m" => self.send_draft(d, true),
                     "p" | "q" | "<Esc>" => self.notify(format!("Draft postponed — <Space>d to resume ({})", d.path.file_name().unwrap_or_default().to_string_lossy()), Level::Info),
@@ -2648,6 +3416,15 @@ impl App {
                         p.sel = 0;
                         self.popup = Popup::Picker(p);
                     }
+                    "<C-s>" => match filtered.get(p.sel).map(|&i| p.items[i].value.clone()) {
+                        Some(PickValue::Attachment(id, idx)) => {
+                            // stay in the list to save more
+                            self.save_attachments(&[(id, idx)]);
+                            self.popup = Popup::Picker(p);
+                        }
+                        Some(PickValue::SaveAttachments(v)) => self.save_attachments(&v),
+                        _ => self.popup = Popup::Picker(p),
+                    },
                     "<CR>" => {
                         let Some(&i) = filtered.get(p.sel) else {
                             self.popup = Popup::Picker(p);
@@ -2691,10 +3468,12 @@ impl App {
             }
             PickValue::MoveTo(a, p) => self.do_move(a, p),
             PickValue::Draft(p) => match compose::load_draft(&p) {
-                Ok(d) => self.editor_job = Some(EditorJob::Mail(d)),
+                Ok(d) => self.open_editor(EditorJob::Mail(d)),
                 Err(e) => self.notify(format!("{e:#}"), Level::Error),
             },
             PickValue::Attachment(id, i) => self.open_attachment(id, i),
+            PickValue::Link(u) => self.open_link(&u),
+            PickValue::SaveAttachments(v) => self.save_attachments(&v),
             PickValue::MailDraft(id) => {
                 if let Some(row) = self.mail.as_ref().and_then(|m| db::load_row(&m.conn, id).ok()) {
                     self.resume_mail_draft(row);
@@ -2705,7 +3484,7 @@ impl App {
                     self.outbox_watch.retain(|w| w.id != id);
                     self.notify("Removed from outbox — draft reopened", Level::Ok);
                     if let Some(d) = q.draft.filter(|p| p.exists()).and_then(|p| compose::load_draft(&p).ok()) {
-                        self.editor_job = Some(EditorJob::Mail(d));
+                        self.open_editor(EditorJob::Mail(d));
                     }
                 }
                 Err(e) => self.notify(format!("{e:#}"), Level::Warn),
@@ -2724,6 +3503,61 @@ impl App {
     }
 
     fn on_input_key(&mut self, key: &str) {
+        if self.mode == Mode::Command {
+            match key {
+                "<Tab>" | "<C-n>" | "<S-Tab>" | "<C-p>" => {
+                    if self.cmd_sel.is_none() {
+                        self.cmd_typed = self.input.clone();
+                    }
+                    let items = self.cmd_completions();
+                    if items.is_empty() {
+                        return;
+                    }
+                    let n = items.len();
+                    let fwd = matches!(key, "<Tab>" | "<C-n>");
+                    let i = match self.cmd_sel {
+                        None if fwd => 0,
+                        None => n - 1,
+                        Some(i) if fwd => (i + 1) % n,
+                        Some(i) => (i + n - 1) % n,
+                    };
+                    self.cmd_sel = Some(i);
+                    self.input = items[i].0.clone();
+                    return;
+                }
+                "<Up>" | "<Down>" => {
+                    // history, filtered by what was typed
+                    if self.hist_pos.is_none() {
+                        self.cmd_typed = self.input.clone();
+                    }
+                    let typed = self.cmd_typed.clone();
+                    let matches: Vec<usize> = (0..self.cmd_history.len()).filter(|&i| self.cmd_history[i].starts_with(&typed)).collect();
+                    let cur = self.hist_pos.and_then(|p| matches.iter().position(|&i| i == p));
+                    let next = match (key, cur) {
+                        ("<Up>", None) => matches.last().copied(),
+                        ("<Up>", Some(c)) => matches.get(c.saturating_sub(1)).copied(),
+                        ("<Down>", Some(c)) if c + 1 < matches.len() => Some(matches[c + 1]),
+                        _ => None,
+                    };
+                    self.hist_pos = next;
+                    self.cmd_sel = None;
+                    self.input = match next {
+                        Some(i) => self.cmd_history[i].clone(),
+                        None => typed,
+                    };
+                    return;
+                }
+                "<CR>" | "<Esc>" | "<C-c>" => {
+                    self.cmd_sel = None;
+                    self.hist_pos = None;
+                }
+                _ => {
+                    // editing: start completing afresh
+                    self.cmd_sel = None;
+                    self.hist_pos = None;
+                }
+            }
+        }
         match key {
             "<Esc>" | "<C-c>" => {
                 if self.mode == Mode::Search {
@@ -2774,11 +3608,6 @@ impl App {
                 self.input.truncate(t);
                 self.live_search();
             }
-            "<Up>" if self.mode == Mode::Command => {
-                if let Some(h) = self.cmd_history.last() {
-                    self.input = h.clone();
-                }
-            }
             "<Space>" => {
                 self.input.push(' ');
                 self.live_search();
@@ -2806,13 +3635,44 @@ impl App {
         self.reload_list(false);
     }
 
+    /// What the `:` line could become: commands, or a command's arguments.
+    pub fn cmd_completions(&self) -> Vec<(String, String)> {
+        let typed = if self.cmd_sel.is_some() { self.cmd_typed.as_str() } else { self.input.as_str() };
+        let typed = typed.trim_start();
+        let ranked = |items: Vec<(String, String)>, q: &str| -> Vec<(String, String)> {
+            let q = q.to_lowercase();
+            let mut pre: Vec<_> = items.iter().filter(|(n, _)| n.to_lowercase().starts_with(&q)).cloned().collect();
+            if q.is_empty() {
+                return pre;
+            }
+            pre.extend(items.iter().filter(|(n, _)| !n.to_lowercase().starts_with(&q) && n.to_lowercase().contains(&q)).cloned());
+            pre
+        };
+        match typed.split_once(' ') {
+            None => ranked(EX_COMMANDS.iter().map(|(n, d)| (n.to_string(), d.to_string())).collect(), typed),
+            Some((cmd, arg)) => {
+                let args: Vec<(String, String)> = match cmd {
+                    "theme" | "colorscheme" | "colo" => crate::theme::THEMES.iter().map(|(n, d)| (n.to_string(), d.to_string())).collect(),
+                    "view" | "v" => ["day", "week", "month", "year", "agenda"].iter().map(|v| (v.to_string(), "calendar view".to_string())).collect(),
+                    "mailbox" | "mb" | "go" => self
+                        .mail
+                        .as_ref()
+                        .map(|m| m.sidebar.iter().filter(|s| matches!(s.kind, SideKind::Scope(_))).map(|s| (s.label.trim().to_string(), String::new())).collect())
+                        .unwrap_or_default(),
+                    _ => vec![],
+                };
+                ranked(args, arg.trim_start()).into_iter().map(|(n, d)| (format!("{cmd} {n}"), d)).collect()
+            }
+        }
+    }
+
     pub fn run_command(&mut self, line: &str) {
         let line = line.trim();
         let (cmd, arg) = line.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((line, ""));
         match cmd {
             "" => {}
             "q" | "q!" | "qa" | "qa!" | "quit" | "wq" | "x" => self.quit = true,
-            "c" | "compose" | "new" | "mail" if cmd != "mail" || !arg.is_empty() => {
+            "write" | "compose" | "new" | "mail" if cmd != "mail" || !arg.is_empty() => {
                 if self.mail.is_none() {
                     self.init_mail();
                 }
@@ -2857,6 +3717,7 @@ impl App {
                 }
                 self.reload_list(false);
             }
+            "attachments" | "att" => self.toggle_att_filter(),
             "threads" => {
                 if let Some(m) = self.mail.as_mut() {
                     m.threads = !m.threads;
@@ -2897,7 +3758,7 @@ impl App {
             "outbox" => self.open_outbox_picker(),
             "undo" => {
                 if !self.undo_send() {
-                    self.notify("Nothing to undo", Level::Info);
+                    self.undo_last();
                 }
             }
             "theme" | "colorscheme" | "colo" | "themes" => {
@@ -2936,6 +3797,17 @@ impl App {
 }
 
 // ---------------------------------------------------------------------------
+
+/// Remove the file of a draft that was prepared but never opened.
+fn discard_unused(job: EditorJob) {
+    match job {
+        EditorJob::Mail(d) if d.fresh => compose::discard(&d.path),
+        EditorJob::Event(d) => {
+            let _ = std::fs::remove_file(&d.path);
+        }
+        _ => {}
+    }
+}
 
 fn is_prefix(seq: &str) -> bool {
     matches!(seq, "g" | "d" | "z" | "Z" | "]" | "[" | "<C-w>" | "<Space>")
@@ -3008,3 +3880,42 @@ fn save_hidden(h: &HashSet<String>) {
         let _ = std::fs::write(hidden_path(), s);
     }
 }
+
+/// `att:<message id>:<index>`, how the reader lists attachments among links.
+fn attachment_ref(u: &str) -> Option<(i64, usize)> {
+    let mut it = u.strip_prefix("att:")?.split(':');
+    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+}
+
+/// `:` commands offered in the command line popup: (name, what it does).
+pub const EX_COMMANDS: &[(&str, &str)] = &[
+    ("write", "new message (:write ada@example.com)"),
+    ("reply", "reply to the selected message"),
+    ("replyall", "reply to all"),
+    ("forward", "forward the selected message"),
+    ("archive", "archive the selected message"),
+    ("delete", "delete the selected message"),
+    ("drafts", "postponed and Mail drafts"),
+    ("outbox", "messages waiting to be sent"),
+    ("undo", "undo the last send, delete, archive, move, flag or read change"),
+    ("sync", "check for new mail"),
+    ("mailbox", "go to a mailbox (:mailbox work)"),
+    ("search", "search all mail (:search budget)"),
+    ("attachments", "only messages with attachments, on / off"),
+    ("threads", "conversations on / off"),
+    ("mail", "mail only"),
+    ("cal", "calendar only"),
+    ("split", "mail and calendar side by side"),
+    ("only", "only the focused pane"),
+    ("view", "calendar view: day week month year agenda"),
+    ("today", "calendar: today"),
+    ("goto", "calendar: a date (:goto 2026-12-25)"),
+    ("event", "new event (:event Lunch tomorrow noon)"),
+    ("calendars", "show / hide calendars"),
+    ("theme", "colour scheme"),
+    ("transparent", "terminal background on / off"),
+    ("config", "edit the config file"),
+    ("herdr", "calendar in a herdr pane"),
+    ("help", "keys and commands"),
+    ("quit", "quit termpost"),
+];

@@ -1,8 +1,10 @@
 pub mod cal;
+pub mod composer;
 pub mod mail;
 
 use crate::{
     app::{App, CalView, Confirm, Focus, Layout, Level, Mode, PickValue, Popup},
+    editor::VMode,
     cal::Event,
     mail::compose,
     theme::{Theme, parse_hex},
@@ -26,10 +28,46 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.rects.list = Rect::default();
     app.rects.reader = Rect::default();
     app.rects.cal = Rect::default();
+    app.rects.compose = Rect::default();
+    app.rects.compose_text = Rect::default();
 
     let rows = RLayout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).split(area);
     tabline(f.buffer_mut(), app, rows[0]);
     let main = rows[1];
+    if app.composer.is_some() {
+        // the compose pane takes the right side (where the calendar sits in
+        // split view); the mail (or calendar) stays on the left
+        if main.width >= 100 {
+            let w = ((main.width as f32) * app.cfg.split_ratio.clamp(0.3, 0.7)) as u16;
+            let cols = RLayout::horizontal([Constraint::Length(w), Constraint::Length(1), Constraint::Min(10)]).split(main);
+            let event = matches!(app.composer.as_ref().map(|c| &c.job), Some(crate::app::EditorJob::Event(_)));
+            if app.layout == Layout::Cal || (event && app.layout == Layout::Split) {
+                cal::draw(f, app, cols[0]);
+            } else {
+                mail::draw(f, app, cols[0]);
+            }
+            let sep_style = Style::default().fg(if app.focus == Focus::Compose { t.accent } else { t.border });
+            vline(f.buffer_mut(), cols[1].x, cols[1].y, cols[1].height, sep_style);
+            composer::draw(f, app, cols[2]);
+        } else {
+            if app.focus != Focus::Compose {
+                app.focus = Focus::Compose;
+            }
+            composer::draw(f, app, main);
+        }
+    } else {
+        if app.focus == Focus::Compose {
+            app.focus = if app.layout == Layout::Cal { Focus::Cal } else { Focus::List };
+        }
+        draw_main(f, app, main);
+    }
+    statusline(f.buffer_mut(), app, rows[2]);
+    cmdline(f.buffer_mut(), app, rows[3]);
+    popups(f, app, area);
+}
+
+fn draw_main(f: &mut Frame, app: &mut App, main: Rect) {
+    let t = app.theme.clone();
     match app.layout {
         Layout::Mail => mail::draw(f, app, main),
         Layout::Cal => cal::draw(f, app, main),
@@ -42,9 +80,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             cal::draw(f, app, cols[2]);
         }
     }
-    statusline(f.buffer_mut(), app, rows[2]);
-    cmdline(f.buffer_mut(), app, rows[3]);
-    popups(f, app, area);
 }
 
 // ---------------------------------------------------------------------------
@@ -157,10 +192,19 @@ fn statusline(buf: &mut Buffer, app: &App, r: Rect) {
     let t = &app.theme;
     let c_style = Style::default().bg(t.status_c).fg(t.fg_dim);
     fill(buf, r, c_style);
-    let (mode_name, mode_col) = match (app.mode, &app.popup) {
-        (Mode::Search, _) => ("SEARCH", t.mode_visual),
-        (Mode::Command, _) => ("COMMAND", t.mode_command),
-        (_, Popup::Picker(_)) => ("PICKER", t.mode_insert),
+    let composer = app.composer.as_ref().filter(|_| app.focus == Focus::Compose);
+    let (mode_name, mode_col) = match (app.mode, &app.popup, composer) {
+        (Mode::Search, _, _) => ("SEARCH", t.mode_visual),
+        (Mode::Command, _, _) => ("COMMAND", t.mode_command),
+        (_, Popup::Picker(_), _) => ("PICKER", t.mode_insert),
+        (_, _, Some(c)) => match (c.ed.prompt.as_ref().map(|p| p.kind), c.ed.mode) {
+            (Some(':'), _) => ("COMMAND", t.mode_command),
+            (Some(_), _) => ("SEARCH", t.mode_visual),
+            (_, VMode::Insert) => ("INSERT", t.mode_insert),
+            (_, VMode::Replace) => ("REPLACE", t.red),
+            (_, m @ (VMode::Visual | VMode::VisualLine)) => (m.label(), t.mode_visual),
+            _ => ("NORMAL", t.mode_normal),
+        },
         _ => ("NORMAL", t.mode_normal),
     };
     let sep_r = if app.icons.on { "" } else { "" };
@@ -179,7 +223,20 @@ fn statusline(buf: &mut Buffer, app: &App, r: Rect) {
     seg(buf, &mut x, sep_r, Style::default().fg(mode_col).bg(t.status_b));
 
     // section b: where am I
-    let (ctx, detail) = if app.focus == Focus::Cal || app.layout == Layout::Cal {
+    let (ctx, detail) = if let Some(c) = composer {
+        let subj = c.header(if matches!(c.job, crate::app::EditorJob::Event(_)) { "Title" } else { "Subject" });
+        let to = c.header("To");
+        let mut d = String::new();
+        if !to.is_empty() {
+            d.push_str(&format!(" → {}", trunc(&to, 40)));
+        } else if !subj.is_empty() {
+            d.push_str(&format!(" {}", trunc(&subj, 40)));
+        }
+        if c.ed.modified() {
+            d.push_str(" [+]");
+        }
+        (format!(" {} {} ", app.icons.get("drafts"), c.title()), d)
+    } else if app.focus == Focus::Cal || app.layout == Layout::Cal {
         let title = match app.cal.view {
             CalView::Day => app.cal.cursor.format("%a %b %-d, %Y").to_string(),
             CalView::Week | CalView::Agenda => app.cal.cursor.format("%b %Y").to_string(),
@@ -217,7 +274,9 @@ fn statusline(buf: &mut Buffer, app: &App, r: Rect) {
 
     // right side
     let clock = Local::now().format("%-I:%M %p").to_string();
-    let pos = if app.focus == Focus::Cal {
+    let pos = if let Some(c) = composer {
+        format!("{}:{}", c.ed.cur.y + 1, c.ed.cur.x + 1)
+    } else if app.focus == Focus::Cal {
         String::new()
     } else if let Some(m) = &app.mail {
         if m.rows.is_empty() { "0/0".into() } else { format!("{}/{}", m.sel + 1, m.rows.len()) }
@@ -269,6 +328,8 @@ fn fmt_num(n: usize) -> String {
 fn cmdline(buf: &mut Buffer, app: &App, r: Rect) {
     let t = &app.theme;
     match app.mode {
+        // shown in the popup instead
+        Mode::Command | Mode::Search if app.cfg.cmdline_popup => return,
         Mode::Command | Mode::Search => {
             let p = if app.mode == Mode::Command { ":" } else { "/" };
             let s = format!("{p}{}", app.input);
@@ -280,6 +341,19 @@ fn cmdline(buf: &mut Buffer, app: &App, r: Rect) {
             return;
         }
         Mode::Normal => {}
+    }
+    let composer = app.composer.as_ref().filter(|_| app.focus == Focus::Compose && matches!(app.popup, Popup::None));
+    if let Some(p) = composer.and_then(|c| c.ed.prompt.as_ref()) {
+        if app.cfg.cmdline_popup {
+            return;
+        }
+        let s = format!("{}{}", p.kind, p.text);
+        let w = width(&s) as u16;
+        put(buf, r.x, r.y, &s, r.width as usize, Style::default().fg(t.fg));
+        if let Some(c) = buf.cell_mut((r.x + w, r.y)) {
+            c.set_symbol(" ").set_style(Style::default().bg(t.fg));
+        }
+        return;
     }
     if let Some((msg, lvl, _)) = &app.status {
         let col = match lvl {
@@ -296,6 +370,9 @@ fn cmdline(buf: &mut Buffer, app: &App, r: Rect) {
         sc.push_str(&c.to_string());
     }
     sc.push_str(&app.pending);
+    if let Some(c) = composer {
+        sc.push_str(&c.ed.pending());
+    }
     if !sc.is_empty() {
         let w = width(&sc) as u16;
         put(buf, r.x + r.width.saturating_sub(w + 2), r.y, &sc, w as usize, t.dim());
@@ -304,6 +381,104 @@ fn cmdline(buf: &mut Buffer, app: &App, r: Rect) {
 
 // ---------------------------------------------------------------------------
 // popups
+
+/// The `:` / `/` line as a floating box near the top, with the matching
+/// commands under it (LazyVim / noice "command palette" style).
+fn cmdline_popup(f: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
+    let composer = app.composer.as_ref().filter(|_| app.focus == Focus::Compose && matches!(app.popup, Popup::None));
+    let (kind, text, items, sel) = match app.mode {
+        // the menu appears once something is typed (or Tab is pressed)
+        Mode::Command => (':', app.input.as_str(), if app.input.is_empty() { vec![] } else { app.cmd_completions() }, app.cmd_sel),
+        Mode::Search => ('/', app.input.as_str(), vec![], None),
+        Mode::Normal => match composer.and_then(|c| c.ed.prompt.as_ref()) {
+            Some(p) => (p.kind, p.text.as_str(), vec![], None),
+            None => return,
+        },
+    };
+    let search = kind != ':';
+    let w = 72.min(area.width.saturating_sub(4)).max(20.min(area.width));
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + (area.height / 5).max(2).min(area.height.saturating_sub(3));
+    let r = Rect { x, y, width: w, height: 3.min(area.height) };
+    f.render_widget(Clear, r);
+    let col = if search { t.yellow } else { t.accent };
+    let title = if search { " Search " } else { " Cmdline " };
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(col).bg(t.bg_float))
+        .style(t.float())
+        .title(Line::from(Span::styled(title, Style::default().fg(col).add_modifier(Modifier::BOLD))));
+    // live search: how many messages match
+    if app.mode == Mode::Search {
+        if let Some(m) = app.mail.as_ref() {
+            block = block.title_bottom(Line::from(Span::styled(format!(" {} matches ", m.rows.len()), t.dim())).right_aligned());
+        }
+    }
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let buf = f.buffer_mut();
+    let icon = if search { format!("{} {kind}", app.icons.get("search")) } else { app.icons.get("cmdline").to_string() };
+    let icon = format!(" {icon} ");
+    let iw = width(&icon) as u16;
+    put(buf, inner.x, inner.y, &icon, iw as usize, Style::default().fg(col).bg(t.bg_float).add_modifier(Modifier::BOLD));
+    // keep the end of a long line (and the cursor) in view
+    let room = inner.width.saturating_sub(iw + 1) as usize;
+    let shown: String = {
+        let mut s = text.to_string();
+        while width(&s) > room {
+            s.remove(0);
+        }
+        s
+    };
+    put(buf, inner.x + iw, inner.y, &shown, room, Style::default().fg(t.fg).bg(t.bg_float));
+    if let Some(c) = buf.cell_mut((inner.x + iw + width(&shown) as u16, inner.y)) {
+        c.set_symbol(" ").set_style(Style::default().bg(t.fg));
+    }
+
+    // completion menu, attached under the box
+    if items.is_empty() {
+        return;
+    }
+    let max_rows = 10usize.min(area.height.saturating_sub(y + 5) as usize).max(1);
+    let n = items.len().min(max_rows);
+    let first = match sel {
+        Some(s) if s >= n => s + 1 - n,
+        _ => 0,
+    };
+    let mr = Rect { x, y: y + 3, width: w, height: n as u16 + 2 };
+    if mr.y + mr.height > area.y + area.height {
+        return;
+    }
+    f.render_widget(Clear, mr);
+    let more = match sel {
+        _ if items.len() <= n => String::new(),
+        Some(s) => format!(" {}/{} ", s + 1, items.len()),
+        None => format!(" {} ", items.len()),
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(t.border).bg(t.bg_float))
+        .style(t.float())
+        .title_bottom(Line::from(Span::styled(more, t.dim())).right_aligned());
+    let mi = block.inner(mr);
+    f.render_widget(block, mr);
+    let buf = f.buffer_mut();
+    let name_w = items.iter().map(|(n, _)| width(n)).max().unwrap_or(0).min(mi.width as usize / 2) + 2;
+    for (row, (i, (name, desc))) in items.iter().enumerate().skip(first).take(n).enumerate() {
+        let yy = mi.y + row as u16;
+        let chosen = sel == Some(i);
+        let bg = if chosen { t.bg_hl } else { t.bg_float };
+        fill(buf, Rect { x: mi.x, y: yy, width: mi.width, height: 1 }, Style::default().bg(bg));
+        if chosen {
+            put(buf, mi.x, yy, "▎", 1, Style::default().fg(col).bg(bg));
+        }
+        put(buf, mi.x + 2, yy, name, name_w, Style::default().fg(if chosen { col } else { t.fg }).bg(bg).add_modifier(Modifier::BOLD));
+        put(buf, mi.x + 2 + name_w as u16, yy, desc, (mi.width as usize).saturating_sub(name_w + 3), Style::default().fg(t.comment).bg(bg));
+    }
+}
 
 fn float_block<'a>(t: &Theme, title: &'a str) -> Block<'a> {
     Block::default()
@@ -322,6 +497,9 @@ fn popups(f: &mut Frame, app: &mut App, area: Rect) {
         && (app.pending == "<Space>" || app.pending_at.elapsed().as_millis() > 400)
     {
         which_key(f, app, area);
+    }
+    if app.cfg.cmdline_popup {
+        cmdline_popup(f, app, area);
     }
     match &app.popup {
         Popup::None => {}
@@ -388,14 +566,14 @@ fn which_key(f: &mut Frame, app: &App, area: Rect) {
     let cal = app.focus == Focus::Cal;
     let entries: Vec<WK> = match app.pending.as_str() {
         "<Space>" => vec![
-            WK("c", "compose mail"),
+            WK("w", "write mail"),
             WK("n", "new event"),
             WK("/", "search all mail"),
             WK("<Space>", "go to mailbox"),
             WK("e", "toggle sidebar"),
             WK("s", "split mail | calendar"),
             WK("m", "mail only"),
-            WK("k", "calendar only"),
+            WK("c", "calendar only"),
             WK("d", "drafts (termpost + Mail)"),
             WK("C", "show/hide calendars"),
             WK("t", "theme"),
@@ -408,13 +586,15 @@ fn which_key(f: &mut Frame, app: &App, area: Rect) {
             WK("i", "all inboxes"),
             WK("u", "unread"),
             WK("f", "flagged"),
+            WK("A", "only with attachments"),
             WK("s", "sent"),
             WK("d", "drafts (Mail)"),
             WK("D", "postponed drafts"),
             WK("m", "go to mailbox"),
             WK("r", "check for new mail"),
             WK("a", "add event from mail"),
-            WK("x", "open HTML in browser"),
+            WK("x", "open link / HTML in browser"),
+            WK("l", "list links in message"),
             WK("g", "top"),
             WK("t", "next tab"),
             WK("T", "previous tab"),
@@ -463,11 +643,13 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("<Space>", "leader menu (which-key)"),
             (":", "command line  (:q :compose :search :view week :goto 2026-12-25 :theme …)"),
+            ("  <Tab> <S-Tab>", "  in :, pick a command / argument    <Up> <Down> history"),
             ("gt / gT", "next / previous tab: Mail · Calendar · Split"),
             ("<C-h> <C-l>", "move focus between panes (also <C-w>h/l/w)"),
             ("<Space>s", "split view: mail left, calendar right"),
             ("<Space>e", "toggle sidebar"),
-            ("<Space>c / <Space>n", "compose mail / new event"),
+            ("c  <Space>c", "calendar only     <Space>m  mail only"),
+            ("w  <Space>w / <Space>n", "write mail (compose) / new event"),
             ("? ", "this help        q  quit (list / calendar)"),
         ],
     ),
@@ -477,14 +659,17 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("j k  gg G  <C-d> <C-u>", "move"),
             ("l  <CR>", "open conversation      h  sidebar"),
             ("/", "filter this mailbox (live)   <Space>/  search all mail"),
-            ("r  R  f", "reply · reply all · forward (opens $EDITOR)"),
-            ("c", "compose"),
+            ("r  R  f", "reply · reply all · forward (in the compose pane)"),
+            ("w", "write a new message      c  calendar"),
             ("e", "archive              dd #  delete"),
-            ("s", "flag / unflag        u  read / unread"),
+            ("s", "flag / unflag        U  read / unread"),
+            ("u", "undo the last delete, archive, move, junk, flag or read change"),
             ("m", "move to mailbox…     !  junk"),
-            ("A", "attachments          gx open HTML in browser"),
+            ("A", "attachments (⏎ open, ^S save)   gx open HTML in browser"),
+            ("D", "save attachments to Downloads"),
             ("O", "open in Mail.app     ga create event from mail"),
             ("gi gu gf gs gd", "inboxes · unread · flagged · sent · drafts"),
+            ("gA", "only messages with attachments, on / off (any mailbox)"),
             ("gm / <Space><Space>", "jump to any mailbox"),
             ("zt", "toggle conversations   gr  check for new mail"),
         ],
@@ -494,6 +679,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("j k  <C-d> <C-u>", "scroll"),
             ("J K  ]] [[", "next / previous message in conversation"),
+            ("<Tab> <S-Tab>", "next / previous link or attachment (or click it)"),
+            ("<CR>  o  gx", "open the chosen one     Y copy link    <Esc> clear"),
+            ("D", "save the chosen attachment, or all, to Downloads"),
+            ("gl", "list every link in the conversation"),
             ("za  <CR>", "show / hide quoted text"),
             ("n p", "next / previous conversation"),
             ("h  q  <Esc>", "back to list"),
@@ -509,21 +698,36 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("t", "today"),
             ("<Tab> <S-Tab>", "cycle events on the selected day"),
             ("<CR>  K", "event details"),
-            ("o / O", "new event / new all-day event (opens $EDITOR)"),
+            ("o / O", "new event / new all-day event (in the compose pane)"),
             ("e", "edit event        dd x  delete event"),
             ("<Space>C", "show / hide calendars"),
             ("<Space>t", "theme picker (live preview)  · :theme <name>"),
-            ("u", "undo send (while “sending in Ns” shows)  · :outbox"),
-            ("<CR> / e", "on a message in Drafts: continue writing it in your editor"),
+            ("u", "undo: a send (while “sending in Ns” shows), else the last mail action  · :outbox"),
+            ("<CR> / e", "on a message in Drafts: continue writing it"),
             ("<Space>d", "drafts — termpost's and Mail.app's"),
         ],
     ),
     (
-        "Compose",
+        "Compose pane (vim)",
         &[
-            ("", "Drafts open in your editor with From/To/Cc/Bcc/Subject/Attach headers."),
-            ("", "Save & quit, then: y send · e edit · m open in Mail.app · p postpone · D discard"),
-            ("", "Attach: ~/path/file.pdf, ~/other.png"),
+            ("", "Opens beside the mail list (where the calendar is in split view)."),
+            ("i a I A o O  <Esc>", "insert · append · line start/end · new line below/above · normal"),
+            ("v V", "visual / visual-line selection"),
+            ("h j k l w b e 0 ^ $", "move (counts work: 3w, 5j) · gj gk by screen line"),
+            ("f t F T ; ,  % { }", "find in line · repeat · matching bracket · paragraph"),
+            ("gg G  <C-d> <C-u>", "top / bottom · half page"),
+            ("d c y + motion", "delete / change / yank: dw ciw da( yy dd cc D C x s"),
+            ("p P  u <C-r>  .", "put · undo · redo · repeat last change"),
+            ("J r R ~ gu gU", "join · replace · overwrite · case"),
+            ("/ ? n N * #", "search  (:noh clears)   :%s/old/new/g  replace"),
+            ("\"+y  \"+p", "copy to / paste from the macOS clipboard"),
+            ("Tab", "complete To/Cc/Bcc addresses, Attach paths, calendars"),
+            ("Enter", "in the header: next field (then the body)"),
+            ("<C-n> <C-p>", "complete a word from the draft (insert mode)"),
+            (":w  :wq ZZ  :q :q!", "save draft · send (asks first) · close · discard changes"),
+            (":nvim", "continue in your external editor ($EDITOR)"),
+            ("<C-h> <C-l>", "leave the pane to read mail, and come back"),
+            ("", "After :wq: y send · e edit · m open in Mail.app · p postpone · D discard"),
         ],
     ),
 ];

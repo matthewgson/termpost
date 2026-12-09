@@ -4,7 +4,7 @@ use crate::{
     mail::{
         compose,
         db::{self, MsgRow},
-        msg::{self, BodyLine, LineKind},
+        msg::{self, LineKind},
     },
     theme::{Theme, avatar_color, blend},
     util::{self, initials, pad_left, trunc, width},
@@ -90,8 +90,12 @@ fn sidebar(buf: &mut Buffer, app: &mut App, r: Rect) {
             SideKind::Header => {
                 put(buf, r.x + 1, y, &it.label, r.width as usize - 2, Style::default().fg(if focused { t.accent } else { t.comment }).add_modifier(Modifier::BOLD));
             }
-            SideKind::Scope(sc) => {
-                let current = *sc == m.scope;
+            SideKind::Scope(_) | SideKind::AttFilter => {
+                let filter = matches!(it.kind, SideKind::AttFilter);
+                let current = match &it.kind {
+                    SideKind::Scope(sc) => *sc == m.scope,
+                    _ => m.att_only,
+                };
                 let sel = i == m.side_sel && focused;
                 let st = if sel { t.side().bg(sel_bg(&t)) } else { t.side() };
                 fill(buf, Rect { x: r.x, y, width: r.width, height: 1 }, st);
@@ -100,7 +104,8 @@ fn sidebar(buf: &mut Buffer, app: &mut App, r: Rect) {
                 }
                 let fg = if current { t.accent } else { t.fg };
                 put(buf, r.x + 2, y, it.icon, 2, st.fg(if current { t.accent } else { t.comment }));
-                let cnt = if it.unread > 0 { it.unread.to_string() } else { String::new() };
+                // the filter is a switch: it says when it is on
+                let cnt = if filter && m.att_only { "on".to_string() } else if it.unread > 0 { it.unread.to_string() } else { String::new() };
                 let lw = r.width as usize - 6 - cnt.len();
                 let mut ls = st.fg(fg);
                 if current {
@@ -132,6 +137,14 @@ fn list(buf: &mut Buffer, app: &mut App, r: Rect) {
     // header
     let hdr = Rect { x: r.x, y: r.y, width: r.width, height: 1 };
     put(buf, r.x + 1, r.y, &title, r.width as usize - 2, Style::default().fg(if focused { t.accent } else { t.fg }).add_modifier(Modifier::BOLD));
+    if m.att_only {
+        let s = format!(" {ic_att} with attachments ");
+        let sw = width(&s) as u16;
+        let fw = if m.filter.is_empty() { 0 } else { width(&m.filter) as u16 + 4 };
+        if sw + fw + width(&title) as u16 + 4 < r.width {
+            put(buf, r.x + r.width - sw - fw - 1, r.y, &s, sw as usize, Style::default().fg(t.bg).bg(t.aqua).add_modifier(Modifier::BOLD));
+        }
+    }
     if !m.filter.is_empty() {
         let s = format!(" /{} ", m.filter);
         let sw = width(&s) as u16;
@@ -197,6 +210,10 @@ fn list(buf: &mut Buffer, app: &mut App, r: Rect) {
                 put(buf, xe, y, &format!(" — {}", row.summary), rest - used, base.fg(t.comment));
             }
             put(buf, r.x + r.width - dw as u16 - 1, y, &date, dw, base.fg(t.comment));
+            if row.att > 0 {
+                let a = if icons_on { ic_att } else { "@" };
+                put(buf, r.x + r.width - dw as u16 - 3, y, a, 1, base.fg(t.aqua).add_modifier(Modifier::BOLD));
+            }
             continue;
         }
         // line 1: sender ............ date
@@ -207,25 +224,35 @@ fn list(buf: &mut Buffer, app: &mut App, r: Rect) {
         put(buf, x0, y, &name, avail.saturating_sub(dw + 1), name_style);
         put(buf, r.x + r.width - dw as u16 - 1, y, &date, dw, base.fg(if unread { t.accent } else { t.comment }));
         // line 2: subject ...... [att] [count]
-        let mut badges = String::new();
-        if row.attachments() > 0 && icons_on {
-            badges.push_str(ic_att);
-        }
-        if row.thread_count > 1 {
-            if !badges.is_empty() {
-                badges.push(' ');
-            }
-            badges.push_str(&if icons_on { format!("{ic_thread}{}", row.thread_count) } else { format!("({})", row.thread_count) });
-        }
-        let bw = width(&badges);
+        // the paperclip (with the number of files when more than one) in
+        // colour, then the conversation count
+        let att = match row.att {
+            0 => String::new(),
+            1 => (if icons_on { ic_att } else { "@" }).to_string(),
+            n => format!("{}{n}", if icons_on { ic_att } else { "@" }),
+        };
+        let thr = if row.thread_count > 1 { if icons_on { format!("{ic_thread}{}", row.thread_count) } else { format!("({})", row.thread_count) } } else { String::new() };
+        let bw = width(&att) + width(&thr) + if !att.is_empty() && !thr.is_empty() { 1 } else { 0 };
         let subj = if row.subject.is_empty() { "(No Subject)" } else { &row.subject };
         put(buf, x0, y + 1, subj, avail.saturating_sub(bw + 1), if unread { base.fg(t.fg).add_modifier(Modifier::BOLD) } else { base.fg(t.fg) });
-        if bw > 0 {
-            put(buf, r.x + r.width - bw as u16 - 1, y + 1, &badges, bw, base.fg(t.comment));
+        let bx = r.x + r.width - bw as u16 - 1;
+        if !att.is_empty() {
+            put(buf, bx, y + 1, &att, width(&att), base.fg(t.aqua).add_modifier(Modifier::BOLD));
         }
-        // line 3: preview
+        if !thr.is_empty() {
+            put(buf, r.x + r.width - width(&thr) as u16 - 1, y + 1, &thr, width(&thr), base.fg(t.comment));
+        }
+        // line 3: preview, led by the (first) attachment's name
         if y + 2 < r.y + r.height {
-            put(buf, x0, y + 2, &row.summary, avail, base.fg(t.comment));
+            let mut px = x0;
+            if row.att > 0 && !row.att_name.is_empty() {
+                let more = if row.att > 1 { format!(" +{}", row.att - 1) } else { String::new() };
+                let chip = format!("{} {}{more}", if icons_on { ic_att } else { "@" }, util::trunc(&row.att_name, (avail / 2).max(12)));
+                px = put(buf, px, y + 2, &chip, avail, base.fg(t.aqua));
+                px = put(buf, px, y + 2, "  ", 2, base);
+            }
+            let used = (px - x0) as usize;
+            put(buf, px, y + 2, &row.summary, avail.saturating_sub(used), base.fg(t.comment));
         }
         // separator
         if y + 3 < r.y + r.height {
@@ -244,45 +271,74 @@ fn list(buf: &mut Buffer, app: &mut App, r: Rect) {
     }
 }
 
-/// Split a line into spans, highlighting URLs.
-fn linkify(text: &str, base: Style, link: Style) -> Vec<Span<'static>> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(i) = rest.find("http://").or_else(|| rest.find("https://")) {
-        if i > 0 {
-            out.push(Span::styled(rest[..i].to_string(), base));
-        }
-        let tail = &rest[i..];
-        let end = tail.find(|c: char| c.is_whitespace() || c == '>' || c == '"' || c == ')' || c == ']').unwrap_or(tail.len());
-        out.push(Span::styled(tail[..end].to_string(), link));
-        rest = &tail[end..];
-    }
-    if !rest.is_empty() {
-        out.push(Span::styled(rest.to_string(), base));
-    }
-    out
-}
-
-fn body_lines(t: &Theme, lines: &[BodyLine]) -> Vec<Line<'static>> {
+/// Body lines as styled ratatui lines, with each line's links as
+/// (start column, end column, conversation-wide link id).
+fn body_lines(t: &Theme, body: &msg::Rendered, gids: &[usize], sel: Option<usize>) -> Vec<(Line<'static>, Vec<(usize, usize, usize)>)> {
     let link = Style::default().fg(t.aqua).add_modifier(Modifier::UNDERLINED);
-    lines
+    let chosen = Style::default().fg(t.bg).bg(t.aqua).add_modifier(Modifier::BOLD);
+    body.lines
         .iter()
-        .map(|l| match l.kind {
-            LineKind::Quote => {
-                let depth = l.text.chars().take_while(|c| *c == '>' || *c == ' ').filter(|c| *c == '>').count().max(1);
-                let txt = l.text.trim_start_matches(['>', ' ']).to_string();
-                let cols = [t.blue, t.purple, t.aqua, t.yellow];
-                let mut v = vec![Span::styled("▎".repeat(depth.min(4)) + " ", Style::default().fg(cols[(depth - 1) % 4]))];
-                v.extend(linkify(&txt, Style::default().fg(t.comment).add_modifier(Modifier::ITALIC), link));
-                Line::from(v)
+        .map(|l| {
+            let (prefix, cut, base) = match l.kind {
+                LineKind::Quote => {
+                    let depth = l.text.chars().take_while(|c| *c == '>' || *c == ' ').filter(|c| *c == '>').count().max(1);
+                    let txt = l.text.trim_start_matches(['>', ' ']);
+                    let cols = [t.blue, t.purple, t.aqua, t.yellow];
+                    let pre = Span::styled("▎".repeat(depth.min(4)) + " ", Style::default().fg(cols[(depth - 1) % 4]));
+                    (Some(pre), l.text.len() - txt.len(), Style::default().fg(t.comment).add_modifier(Modifier::ITALIC))
+                }
+                LineKind::QuoteHeader | LineKind::Signature | LineKind::Link => (None, 0, Style::default().fg(t.comment)),
+                LineKind::Fold => (None, 0, Style::default().fg(t.purple).add_modifier(Modifier::ITALIC)),
+                LineKind::Text => (None, 0, Style::default().fg(t.fg)),
+            };
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut col = 0;
+            if let Some(p) = prefix {
+                col += width(&p.content);
+                spans.push(p);
             }
-            LineKind::QuoteHeader => Line::from(Span::styled(l.text.clone(), Style::default().fg(t.comment))),
-            LineKind::Signature => Line::from(linkify(&l.text, Style::default().fg(t.comment), link)),
-            LineKind::Fold => Line::from(Span::styled(l.text.clone(), Style::default().fg(t.purple).add_modifier(Modifier::ITALIC))),
-            LineKind::Link => Line::from(linkify(&l.text, Style::default().fg(t.comment), link)),
-            LineKind::Text => Line::from(linkify(&l.text, Style::default().fg(t.fg), link)),
+            let mut hits = Vec::new();
+            let mut pos = cut;
+            let mut links = l.links.clone();
+            links.sort_by_key(|k| k.start);
+            for k in links {
+                let (ks, ke) = (k.start.max(pos), k.end);
+                if ke <= ks || !l.text.is_char_boundary(ks) || !l.text.is_char_boundary(ke) {
+                    continue;
+                }
+                if ks > pos {
+                    let seg = &l.text[pos..ks];
+                    col += width(seg);
+                    spans.push(Span::styled(seg.to_string(), base));
+                }
+                let seg = &l.text[ks..ke];
+                let gid = gids.get(k.url).copied().unwrap_or(usize::MAX);
+                let w = width(seg);
+                hits.push((col, col + w, gid));
+                col += w;
+                spans.push(Span::styled(seg.to_string(), if Some(gid) == sel { chosen } else { link }));
+                pos = ke;
+            }
+            if pos < l.text.len() {
+                spans.push(Span::styled(l.text[pos..].to_string(), base));
+            }
+            (Line::from(spans), hits)
         })
         .collect()
+}
+
+/// The conversation-wide index of a link (or `att:<id>:<n>` attachment),
+/// adding it on first sight with its text and line.
+fn link_gid(links: &mut Vec<String>, text: &mut Vec<String>, line: &mut Vec<usize>, url: &str, label: &str, li: usize) -> usize {
+    match links.iter().position(|x| x == url) {
+        Some(i) => i,
+        None => {
+            links.push(url.to_string());
+            text.push(label.to_string());
+            line.push(li);
+            links.len() - 1
+        }
+    }
 }
 
 fn reader(buf: &mut Buffer, app: &mut App, r: Rect) {
@@ -316,9 +372,57 @@ fn reader(buf: &mut Buffer, app: &mut App, r: Rect) {
     lines.push(Line::from(""));
 
     let rows: Vec<MsgRow> = rd.rows.clone();
+    let link_sel = rd.link_sel;
+    let mut links: Vec<String> = Vec::new();
+    let mut link_text: Vec<String> = Vec::new();
+    let mut link_line: Vec<usize> = Vec::new();
+    let mut link_hits: Vec<(usize, usize, usize, usize)> = Vec::new();
+    // download buttons: (line, col0, col1, message id, attachment index)
+    let mut save_hits: Vec<(usize, usize, usize, i64, usize)> = Vec::new();
     let unfolded = rd.unfolded.clone();
     let focus_idx = rd.focus;
     let many = rows.len() > 1;
+    let ic_dl = app.icons.get("download");
+    let chip = Style::default().fg(t.aqua).bg(t.bg_hl);
+    let chip_sel = Style::default().fg(t.bg).bg(t.aqua).add_modifier(Modifier::BOLD);
+    let dl_btn = Style::default().fg(t.green).bg(t.bg_hl).add_modifier(Modifier::BOLD);
+
+    // Every attachment in the conversation, up top, with the message it came in.
+    let all_att: Vec<(usize, i64, msg::Attachment)> = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(ci, row)| match m.bodies.get(&row.id) {
+            Some(Some(p)) => p.attachments.iter().map(|a| (ci, row.id, a.clone())).collect(),
+            _ => vec![],
+        })
+        .collect();
+    if many && !all_att.is_empty() {
+        let n_msgs = all_att.iter().map(|a| a.0).collect::<std::collections::HashSet<_>>().len();
+        let n = all_att.len();
+        lines.push(Line::from(vec![
+            Span::styled(format!("{ic_att} {n} attachment{} in {n_msgs} message{}", if n == 1 { "" } else { "s" }, if n_msgs == 1 { "" } else { "s" }), Style::default().fg(t.aqua).add_modifier(Modifier::BOLD)),
+            Span::styled("   ⏎ open · D save all to Downloads", t.dim()),
+        ]));
+        for (ci, id, a) in &all_att {
+            let li = lines.len();
+            let gid = link_gid(&mut links, &mut link_text, &mut link_line, &format!("att:{id}:{}", a.index), &a.name, li);
+            let row = &rows[*ci];
+            let who = row.from_display().split([' ', ',']).find(|w| !w.is_empty()).unwrap_or("").to_string();
+            let tail = format!("  {}  ·  {who}, {}", util::att_size(a.size), util::list_date(row.date));
+            let name = format!(" {} ", trunc(&a.name, inner_w.saturating_sub(width(&tail) + 9).max(12)));
+            let dl = format!(" {ic_dl} ");
+            let (c0, c1) = (2, 2 + width(&name));
+            link_hits.push((li, c0, c1, gid));
+            save_hits.push((li, c1, c1 + width(&dl), *id, a.index));
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(name, if link_sel == Some(gid) { chip_sel } else { chip }),
+                Span::styled(dl, dl_btn),
+                Span::styled(tail, t.dim()),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
     let mut card_ranges = Vec::new();
     for (ci, row) in rows.iter().enumerate() {
         let start = lines.len();
@@ -375,6 +479,36 @@ fn reader(buf: &mut Buffer, app: &mut App, r: Rect) {
             let ac = acct_of.iter().find(|x| x.0 == row.mailbox).map(|x| x.1.clone()).unwrap_or_default();
             lines.push(Line::from(Span::styled(format!("{indent}{mb} — {ac}"), Style::default().fg(blend(t.comment, t.bg, 0.7)))));
         }
+        // this message's attachments, under its header
+        if let Some(Some(p)) = parsed.as_ref() {
+            if !p.attachments.is_empty() {
+                let mut spans: Vec<Span> = vec![Span::raw(indent.clone())];
+                let mut col = width(&indent);
+                for a in &p.attachments {
+                    let name = format!(" {ic_att} {} · {} ", trunc(&a.name, 36), util::att_size(a.size));
+                    let dl = format!(" {ic_dl} ");
+                    let w = width(&name) + width(&dl);
+                    if col + w > inner_w && spans.len() > 1 {
+                        lines.push(Line::from(std::mem::take(&mut spans)));
+                        spans.push(Span::raw(indent.clone()));
+                        col = width(&indent);
+                    }
+                    let li = lines.len();
+                    let gid = link_gid(&mut links, &mut link_text, &mut link_line, &format!("att:{}:{}", row.id, a.index), &a.name, li);
+                    link_hits.push((li, col, col + width(&name), gid));
+                    save_hits.push((li, col + width(&name), col + w, row.id, a.index));
+                    spans.push(Span::styled(name, if link_sel == Some(gid) { chip_sel } else { chip }));
+                    spans.push(Span::styled(dl, dl_btn));
+                    spans.push(Span::raw(" "));
+                    col += w + 1;
+                }
+                lines.push(Line::from(spans));
+                if !many {
+                    let what = if p.attachments.len() == 1 { "save to Downloads" } else { "save all to Downloads" };
+                    lines.push(Line::from(Span::styled(format!("{indent}Tab choose · ⏎ open · D {what}"), t.dim())));
+                }
+            }
+        }
         lines.push(Line::from(""));
 
         match parsed {
@@ -393,34 +527,36 @@ fn reader(buf: &mut Buffer, app: &mut App, r: Rect) {
                 let body = if let Some(b) = m.render_cache.get(&key) {
                     b.clone()
                 } else {
-                    let text = msg::body_text(&p, inner_w);
-                    let b = msg::render_body(&text, inner_w, fold);
+                    let rich = msg::body_rich(&p, inner_w);
+                    let b = msg::render_body(&rich, inner_w, fold);
                     if m.render_cache.len() > 300 {
                         m.render_cache.clear();
                     }
                     m.render_cache.insert(key, b.clone());
                     b
                 };
-                lines.extend(body_lines(&t, &body));
-                if !p.attachments.is_empty() {
-                    lines.push(Line::from(""));
-                    let mut chips: Vec<Span> = Vec::new();
-                    let mut cw = 0;
-                    for a in &p.attachments {
-                        let s = format!(" {ic_att} {} · {} ", trunc(&a.name, 40), util::human_size(a.size as u64));
-                        let sw = width(&s) + 1;
-                        if cw + sw > inner_w && !chips.is_empty() {
-                            lines.push(Line::from(std::mem::take(&mut chips)));
-                            cw = 0;
+                // conversation-wide link ids, in reading order
+                let gids: Vec<usize> = body.urls.iter().map(|u| link_gid(&mut links, &mut link_text, &mut link_line, u, "", usize::MAX)).collect();
+                for (line, hits) in body_lines(&t, &body, &gids, link_sel) {
+                    let li = lines.len();
+                    for &(c0, c1, gid) in &hits {
+                        if gid < links.len() {
+                            if link_line[gid] == usize::MAX {
+                                link_line[gid] = li;
+                            }
+                            // the link's words, from its first appearance
+                            if link_line[gid] + 3 > li && link_text[gid].len() < 80 {
+                                let seg: String = line.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+                                let seg = util::slice_cols(&seg, c0, c1);
+                                if !link_text[gid].is_empty() {
+                                    link_text[gid].push(' ');
+                                }
+                                link_text[gid].push_str(seg.trim());
+                            }
                         }
-                        chips.push(Span::styled(s, Style::default().fg(t.aqua).bg(t.bg_hl)));
-                        chips.push(Span::raw(" "));
-                        cw += sw;
+                        link_hits.push((li, c0, c1, gid));
                     }
-                    if !chips.is_empty() {
-                        lines.push(Line::from(chips));
-                    }
-                    lines.push(Line::from(Span::styled("A to open attachments", t.dim())));
+                    lines.push(line);
                 }
             }
         }
@@ -440,9 +576,34 @@ fn reader(buf: &mut Buffer, app: &mut App, r: Rect) {
         rd.follow_focus = false;
         rd.scroll = rd.card_offsets.get(rd.focus).copied().unwrap_or(0);
     }
+    // bring the selected link into view
+    if rd.link_follow {
+        rd.link_follow = false;
+        if let Some(&li) = rd.link_sel.and_then(|g| link_line.get(g)) {
+            let h = r.height as usize;
+            if li < rd.scroll + 1 || li + 2 > rd.scroll + h {
+                rd.scroll = li.saturating_sub(h / 3);
+            }
+        }
+    }
     let max = lines.len().saturating_sub(r.height as usize / 2);
     rd.scroll = rd.scroll.min(max);
     let scroll = rd.scroll;
+    let x0 = r.x + pad;
+    rd.hits = link_hits
+        .iter()
+        .filter(|(li, ..)| *li >= scroll && *li < scroll + r.height as usize)
+        .map(|&(li, c0, c1, gid)| (x0 + c0 as u16, x0 + (c1 as u16).min(inner_w as u16), r.y + (li - scroll) as u16, gid))
+        .collect();
+    rd.saves = save_hits
+        .iter()
+        .filter(|(li, ..)| *li >= scroll && *li < scroll + r.height as usize)
+        .map(|&(li, c0, c1, id, idx)| (x0 + c0 as u16, x0 + (c1 as u16).min(inner_w as u16), r.y + (li - scroll) as u16, id, idx))
+        .collect();
+    if rd.link_sel.map(|g| g >= links.len()).unwrap_or(false) {
+        rd.link_sel = None;
+    }
+    rd.links = links.into_iter().zip(link_text).map(|(u, t)| (u, t)).collect();
 
     for (i, line) in lines.iter().enumerate().skip(scroll).take(r.height as usize) {
         let y = r.y + (i - scroll) as u16;

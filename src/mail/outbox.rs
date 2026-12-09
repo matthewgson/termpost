@@ -166,7 +166,9 @@ pub fn deliver(id: &str) -> Result<()> {
     let _ = std::fs::remove_file(file(id, "pid"));
     match result {
         Ok(how) => {
-            log_sent(&q, if how.contains("scripted") { "script" } else { "native" });
+            if std::env::var_os("TERMPOST_DRY_SEND").is_none() {
+                log_sent(&q, if how.contains("scripted") { "script" } else { "native" });
+            }
             if let Some(d) = &q.draft {
                 compose::discard(d);
             }

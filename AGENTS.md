@@ -10,9 +10,12 @@ has, you can use. Every command prints JSON on stdout. On failure it prints
 ```sh
 termpost list --unread --limit 20          # newest first; also --inbox --flagged --sent --all
 termpost list --mailbox "Work/Inbox"        # "Account/Path", a name, or an ID from `termpost mailboxes`
+termpost list --attachments --limit 20     # only messages with attachments (any of the above)
 termpost search "budget meeting" --limit 10 # sender, subject and preview, across all mailboxes
 termpost read 123456                        # headers + plain-text body + attachment names
 termpost read 123456 --thread               # the whole conversation, oldest first
+termpost save 123456                        # its attachments into ~/Downloads ("saved": paths)
+termpost save 123456 --name a.pdf --to /tmp # one attachment, somewhere else
 termpost accounts                           # which addresses you can send from
 ```
 
@@ -25,10 +28,19 @@ Draft first when the user hasn't explicitly asked you to send:
 ```sh
 termpost draft --to "Ada <ada@example.com>" --subject "Notes" --body-file /tmp/body.txt
 termpost draft --reply 123456 --body "Thanks, Thursday works."   # recipients, Re: subject, quote filled in
+termpost draft --reply-all 123456 --cc "Amy <amy@example.com>" --body-file /tmp/b.txt --save-to-mail
 ```
 
-The user can review and send drafts from the termpost TUI (`<Space>d`).
-`--open` puts the draft in a Mail.app compose window instead.
+By default a draft is a termpost file the user can review and send from the
+TUI (`<Space>d`). `--save-to-mail` puts it in Mail's Drafts folder instead
+(in the background, no window) and returns its Mail `id`, which
+`termpost send --draft <id>` sends. `--open` opens it in a Mail compose window.
+
+With `--reply`, `--reply-all` or `--forward`, `--to` and `--cc` **add** to the
+recipients filled in from the original (an address already there is not
+repeated). `--replace-to` / `--replace-cc` replace that list instead
+(`--replace-cc` alone empties the Cc). The JSON result lists `to`, `cc` and
+`bcc` separately; check them before sending.
 
 Drafts the user saved in Mail.app (on any device) work too:
 
@@ -62,8 +74,8 @@ termpost send --to a@example.com --cc b@example.com --subject "Report" \
   override, and `--no-quote` / `--no-signature` to skip the quote or signature.
 * Bodies are plain text. Literal `\n` in `--body` becomes a newline. For
   longer text prefer `--body-file` or `--body -` with stdin.
-* termpost pastes the text into Mail's own compose window, so Mail.app
-  flashes to the front for about half a second when a message goes out.
+* termpost types the text into Mail's own compose window in the background
+  (Mail is not brought to the front and the clipboard is not touched).
   Replies use Mail's own quote of the original, so the quote in a termpost
   draft file is only for reference: edits to it are not sent.
 

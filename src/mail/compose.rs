@@ -1,4 +1,5 @@
-//! Compose drafts as plain files you edit in Neovim:
+//! Compose drafts as plain files, edited in termpost's own compose pane (or
+//! your `$EDITOR` with `inline_editor = false`):
 //!
 //! ```text
 //! From: Ada Lovelace <ada@example.edu>
@@ -43,6 +44,8 @@ pub struct Draft {
     /// 1-based line to put the cursor on.
     pub cursor_line: usize,
     pub original: String,
+    /// Created just now (not resumed): if it is closed untouched, throw it away.
+    pub fresh: bool,
 }
 
 pub fn fmt_addr(name: &str, addr: &str) -> String {
@@ -158,10 +161,15 @@ pub fn write_draft(t: Template) -> Result<Draft> {
         s.push_str(&t.body);
         s.push('\n');
     }
+    // quoted mail often carries CRLF; keep the file in plain newlines so the
+    // editor and the "was it changed?" check see the same text
+    if s.contains('\r') {
+        s = s.replace("\r\n", "\n").replace('\r', "\n");
+    }
     std::fs::write(&path, &s)?;
     std::fs::write(path.with_extension("json"), serde_json::to_string(&t.meta)?)?;
     let cursor_line = if t.to.is_empty() { 2 } else { body_line };
-    Ok(Draft { path, meta: t.meta, cursor_line, original: s })
+    Ok(Draft { path, meta: t.meta, cursor_line, original: s, fresh: true })
 }
 
 /// A draft file's text with plain `\n` line ends. Neovim's mail ftplugin
@@ -177,7 +185,7 @@ pub fn load_draft(path: &Path) -> Result<Draft> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| DraftMeta::new("new"));
-    Ok(Draft { path: path.to_path_buf(), meta, cursor_line: 8, original })
+    Ok(Draft { path: path.to_path_buf(), meta, cursor_line: 8, original, fresh: false })
 }
 
 pub fn discard(path: &Path) {
@@ -185,8 +193,9 @@ pub fn discard(path: &Path) {
     let _ = std::fs::remove_file(path.with_extension("json"));
 }
 
-pub fn list_drafts() -> Vec<(PathBuf, String, String)> {
-    let mut v: Vec<(PathBuf, String, String)> = std::fs::read_dir(drafts_dir())
+/// termpost's drafts: (path, subject, To, Cc).
+pub fn list_drafts() -> Vec<(PathBuf, String, String, String)> {
+    let mut v: Vec<(PathBuf, String, String, String)> = std::fs::read_dir(drafts_dir())
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.path())
@@ -198,7 +207,8 @@ pub fn list_drafts() -> Vec<(PathBuf, String, String)> {
                     };
                     let subj = get("Subject:");
                     let to = get("To:");
-                    (p, subj, to)
+                    let cc = get("Cc:");
+                    (p, subj, to, cc)
                 })
                 .collect()
         })
@@ -243,6 +253,7 @@ pub fn parse_draft(d: &Draft) -> Result<Outgoing> {
         visible: false,
         quoted: String::new(),
         delete_after: d.meta.mail_draft.clone(),
+        save_only: false,
     };
     if o.reference.is_none() && !matches!(o.kind, OutKind::New) {
         o.kind = OutKind::New;

@@ -101,6 +101,8 @@ struct Msg {
     msgid: String,
     in_reply_to: Option<String>,
     attach: Vec<(String, usize)>,
+    /// An HTML body; `body` then only feeds the list preview.
+    html: Option<String>,
 }
 
 fn p(x: (&str, &str)) -> (String, String) {
@@ -240,7 +242,10 @@ fn rfc822(m: &Msg) -> Vec<u8> {
     }
     h.push_str("MIME-Version: 1.0\n");
     let body = &m.body;
-    if m.attach.is_empty() {
+    if let Some(html) = &m.html {
+        // HTML only, like most notification mail (`body` is just the preview)
+        h.push_str(&format!("Content-Type: text/html; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n{html}\n"));
+    } else if m.attach.is_empty() {
         h.push_str(&format!("Content-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n{body}\n"));
     } else {
         let b = "termpost-demo-boundary";
@@ -342,6 +347,7 @@ fn messages() -> Vec<Msg> {
             msgid: format!("<demo-{n}-{}@example.edu>", hash(subject).rem_euclid(1_000_000)),
             in_reply_to: None,
             attach: vec![],
+            html: None,
         }
     };
 
@@ -373,7 +379,33 @@ fn messages() -> Vec<Msg> {
     m3.conv = conv;
     m3.in_reply_to = Some(id2);
     m3.read = false;
+    m3.attach = vec![("methods-draft3.pdf".into(), 191_000), ("appendix-b-robustness.pdf".into(), 74_000)];
     v.extend([m1, m2, m3]);
+
+    // --- Mail with links: an HTML notice and a plain-text long URL ----------
+    let html = r#"<html><body><table width="600"><tr><td>
+<h2>Your poster session is confirmed</h2>
+<p>Hi Alex, your poster <b>County Minimum Wages and Teen Employment</b> is scheduled for Friday at 2 PM.</p>
+<table><tr><td style="background:#2563eb;padding:12px"><a href="https://nam04.safelinks.protection.outlook.com/?url=https%3A%2F%2Fcae2027.example.org%2Fposters%2F4821%3Fview%3Dschedule&amp;data=05%7C02%7Calex.kim%40example.edu%7Cdemo&amp;reserved=0">View your schedule</a></td></tr></table>
+<p>Need to change something? <a href="https://cae2027.example.org/help/posters">Read the poster guidelines</a> or write to <a href="mailto:chairs@cae2027.example.org">the program chairs</a>.</p>
+<p><a href="https://cae2027.example.org/venue">Venue &amp; maps</a> · <a href="https://cae2027.example.org/privacy">Privacy</a></p>
+</td></tr></table></body></html>"#;
+    let text = "Your poster session is confirmed\n\nView your schedule: https://cae2027.example.org/posters/4821?view=schedule\n";
+    let mut m = mk(WORK, "Inbox", CHAIRS, vec![ME], "Poster session confirmed", text.into(), at(0, 7, 55));
+    m.html = Some(html.into());
+    m.read = false;
+    v.push(m);
+    let mut m = mk(
+        WORK,
+        "Inbox",
+        LIB,
+        vec![ME],
+        "Your interlibrary loan is ready",
+        "Hello Alex,\n\nThe article you requested is ready to download until December 15:\nhttps://library.example.edu/ill/download?request=ILL-2026-118734&token=9f8a7c6e5d4b3a29180716253443526170819a0b1c2d3e4f5a6b7c8d9e0f1a2b\n\nQuestions? See www.library.example.edu/ill or reply to this message.\n\nUniversity Library".into(),
+        at(0, 8, 20),
+    );
+    m.read = true;
+    v.push(m);
 
     // --- Today ---------------------------------------------------------------
     let mut m = mk(WORK, "Inbox", JORDAN, vec![ME], "Lunch Friday?", "Hey Alex,\n\nAre you free for lunch on Friday? The new place on Elm Street finally opened. Noon works for me, but I can do 12:30 too.\n\nJordan".into(), at(0, 10, 5));
@@ -544,6 +576,7 @@ pub fn send(o: &Outgoing) -> Result<String> {
         msgid,
         in_reply_to,
         attach: o.attachments.iter().map(|a| (a.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(), 50_000)).collect(),
+        html: None,
     };
     insert(&c, &d, &m)?;
     if let Some(dr) = &o.delete_after {
