@@ -369,6 +369,8 @@ pub struct UiRects {
     pub compose: Rect,
     /// The text area inside the compose pane (for mouse clicks).
     pub compose_text: Rect,
+    /// How far the help (`?`) can scroll at the current size.
+    pub help_max: usize,
 }
 
 pub struct App {
@@ -479,6 +481,7 @@ impl App {
                 cal: Rect::default(),
                 compose: Rect::default(),
                 compose_text: Rect::default(),
+                help_max: usize::MAX,
             },
             dirty: true,
             last_clock: 0,
@@ -3319,13 +3322,24 @@ impl App {
         let popup = std::mem::replace(&mut self.popup, Popup::None);
         match popup {
             Popup::None => {}
-            Popup::Help(scroll) => match key {
-                "j" | "<Down>" => self.popup = Popup::Help(scroll + 1),
-                "k" | "<Up>" => self.popup = Popup::Help(scroll.saturating_sub(1)),
-                "<C-d>" => self.popup = Popup::Help(scroll + 10),
-                "<C-u>" => self.popup = Popup::Help(scroll.saturating_sub(10)),
-                _ => {}
-            },
+            Popup::Help(scroll) => {
+                // stop at the bottom, so k scrolls back up straight away
+                let max = self.rects.help_max;
+                let scroll = scroll.min(max);
+                self.popup = Popup::Help(match key {
+                    "j" | "<Down>" => (scroll + 1).min(max),
+                    "k" | "<Up>" => scroll.saturating_sub(1),
+                    "<C-d>" => (scroll + 10).min(max),
+                    "<C-u>" => scroll.saturating_sub(10),
+                    "gg" | "<Home>" => 0,
+                    "G" | "<End>" => max,
+                    _ => {
+                        // any other key closes the help
+                        self.popup = Popup::None;
+                        return;
+                    }
+                });
+            }
             Popup::EventDetail(e) => match key {
                 "e" => self.edit_event(e),
                 "x" | "d" | "<Del>" => {

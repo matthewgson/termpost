@@ -503,7 +503,10 @@ fn popups(f: &mut Frame, app: &mut App, area: Rect) {
     }
     match &app.popup {
         Popup::None => {}
-        Popup::Help(scroll) => help(f, &t, area, *scroll),
+        Popup::Help(scroll) => {
+            let scroll = *scroll;
+            app.rects.help_max = help(f, &t, area, scroll);
+        }
         Popup::Picker(p) => {
             let filtered = p.filtered();
             let h = (filtered.len() as u16 + 4).clamp(6, area.height.saturating_sub(6).max(6)).min(24);
@@ -827,7 +830,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-fn help(f: &mut Frame, t: &Theme, area: Rect, scroll: usize) {
+/// Draws the keymaps; returns how far they can scroll.
+fn help(f: &mut Frame, t: &Theme, area: Rect, scroll: usize) -> usize {
     let r = centered(area, 96, area.height.saturating_sub(4));
     f.render_widget(Clear, r);
     let block = float_block(t, "Keymaps");
@@ -847,6 +851,7 @@ fn help(f: &mut Frame, t: &Theme, area: Rect, scroll: usize) {
     let max = lines.len().saturating_sub(inner.height as usize);
     let p = Paragraph::new(lines).scroll((scroll.min(max) as u16, 0));
     f.render_widget(p, inner);
+    max
 }
 
 fn confirm(f: &mut Frame, app: &App, t: &Theme, area: Rect, c: &Confirm) {
