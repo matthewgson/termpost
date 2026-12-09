@@ -31,7 +31,8 @@ third-party mail clients. termpost never sees a password or an OAuth token.
   a mini-month, calendar colours and a red now-line.
 * **Feels like Neovim**: `hjkl`, counts, `gg`/`G`, `dd`, `za`, `:`
   commands in a LazyVim-style popup with completion (`Tab`) and history
-  (`Up`), a which-key leader menu, and a lualine-style statusline.
+  (`Up`), a LazyVim-style which-key menu for `<Space>`, `g`, `z` and
+  `<C-w>`, and a lualine-style statusline.
   `cmdline_popup = false` puts the command line back on the bottom row.
 * **Split view**: mail and calendar side by side, or the calendar in its
   own herdr pane.
@@ -76,9 +77,10 @@ events written in the compose pane as a few `Field: value` lines.
 **Split view, commands and themes.** Mail and calendar side by side.
 `<C-h>`/`<C-l>` move between panes, and the focused pane is drawn in the
 accent colour. `:` opens a command popup where `Tab` completes commands and
-their arguments. `<Space>t` previews 23 colour schemes as you scroll.
+their arguments, and `<Space>` shows every leader key in a which-key menu.
+`<Space>t` previews 23 colour schemes as you scroll.
 
-![Split view with mail and calendar, moving focus between panes, the command popup completing a theme name, then previewing themes](docs/media/split.gif)
+![Split view with mail and calendar, moving focus between panes, the command popup completing a theme name, the which-key leader menu, then previewing themes](docs/media/split.gif)
 
 **For scripts and AI agents.** Every command prints JSON. Sends from the
 command line wait in the same outbox, so you can cancel an agent's message.

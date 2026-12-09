@@ -559,81 +559,176 @@ fn popups(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-struct WK(&'static str, &'static str);
+/// Icon colours, as mini.icons tints them in LazyVim.
+#[derive(Clone, Copy)]
+enum Hue {
+    Blue,
+    Green,
+    Yellow,
+    Orange,
+    Purple,
+    Aqua,
+    Red,
+    Grey,
+}
 
+/// One which-key row: key, icon (Nerd Font), icon colour, description.
+/// A description starting with "+" is a group (another menu).
+struct WK(&'static str, &'static str, Hue, &'static str);
+
+fn which_key_entries(pending: &str, cal: bool) -> Vec<WK> {
+    use Hue::*;
+    match pending {
+        "<Space>" => vec![
+            WK("w", "\u{f09eb}", Blue, "Write mail"),
+            WK("n", "\u{f00f3}", Green, "New event"),
+            WK("/", "\u{f0961}", Yellow, "Search all mail"),
+            WK("<Space>", "\u{f0770}", Yellow, "Go to mailbox"),
+            WK("d", "\u{f0dc8}", Orange, "Drafts (termpost + Mail)"),
+            WK("m", "\u{f01f0}", Blue, "Mail only"),
+            WK("c", "\u{f0e17}", Green, "Calendar only"),
+            WK("s", "\u{f0bcc}", Aqua, "Split: mail | calendar"),
+            WK("e", "\u{f06fd}", Aqua, "Toggle sidebar"),
+            WK("C", "\u{f00f1}", Green, "Show / hide calendars"),
+            WK("t", "\u{f03d8}", Purple, "Theme"),
+            WK("r", "\u{f04e6}", Aqua, "Check for new mail"),
+            WK("?", "\u{f02d7}", Grey, "All keys (help)"),
+            WK("q", "\u{f0206}", Red, "Quit"),
+        ],
+        "g" if cal => vec![
+            WK("g", "\u{f0623}", Grey, "First hour"),
+            WK("t", "\u{f0142}", Grey, "Next tab"),
+            WK("T", "\u{f0141}", Grey, "Previous tab"),
+        ],
+        "g" => vec![
+            WK("i", "\u{f0d88}", Blue, "All inboxes"),
+            WK("u", "\u{f01ee}", Blue, "Unread"),
+            WK("f", "\u{f023b}", Red, "Flagged"),
+            WK("s", "\u{f048a}", Blue, "Sent"),
+            WK("d", "\u{f03eb}", Orange, "Drafts (Mail)"),
+            WK("D", "\u{f12e1}", Orange, "Postponed drafts"),
+            WK("A", "\u{f03e2}", Aqua, "Only with attachments"),
+            WK("m", "\u{f0770}", Yellow, "Go to mailbox"),
+            WK("r", "\u{f04e6}", Aqua, "Check for new mail"),
+            WK("a", "\u{f00f3}", Green, "Event from this mail"),
+            WK("x", "\u{f059f}", Purple, "Open link / HTML in browser"),
+            WK("l", "\u{f0339}", Purple, "List links"),
+            WK("g", "\u{f0623}", Grey, "Top"),
+            WK("t", "\u{f0142}", Grey, "Next tab"),
+            WK("T", "\u{f0141}", Grey, "Previous tab"),
+        ],
+        "z" => vec![
+            WK("t", "\u{f028c}", Blue, "Conversations on / off"),
+            WK("a", "\u{f027e}", Grey, "Quoted text on / off"),
+            WK("z", "\u{f01a3}", Grey, "Center"),
+        ],
+        "<C-w>" => vec![
+            WK("h", "\u{f0141}", Grey, "Focus left"),
+            WK("l", "\u{f0142}", Grey, "Focus right"),
+            WK("w", "\u{f04e9}", Grey, "Next pane"),
+            WK("v", "\u{f0bcc}", Aqua, "Split"),
+            WK("o", "\u{f0293}", Aqua, "Only this pane"),
+        ],
+        "d" => vec![WK("d", "\u{f01b4}", Red, if cal { "Delete event" } else { "Delete message" })],
+        "]" => vec![WK("]", "\u{f04ad}", Grey, "Next message"), WK("e", "\u{f04ad}", Green, "Next event")],
+        "[" => vec![WK("[", "\u{f04ae}", Grey, "Previous message"), WK("e", "\u{f04ae}", Green, "Previous event")],
+        "Z" => vec![WK("Z", "\u{f0206}", Red, "Quit"), WK("Q", "\u{f0206}", Red, "Quit")],
+        _ => vec![],
+    }
+}
+
+/// The which-key popup, after LazyVim's ("helix" preset): a rounded float in
+/// the bottom-right corner, one `key ➜ icon description` per row, the keys
+/// typed so far in the title. Tall lists flow into more columns.
 fn which_key(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
-    let cal = app.focus == Focus::Cal;
-    let entries: Vec<WK> = match app.pending.as_str() {
-        "<Space>" => vec![
-            WK("w", "write mail"),
-            WK("n", "new event"),
-            WK("/", "search all mail"),
-            WK("<Space>", "go to mailbox"),
-            WK("e", "toggle sidebar"),
-            WK("s", "split mail | calendar"),
-            WK("m", "mail only"),
-            WK("c", "calendar only"),
-            WK("d", "drafts (termpost + Mail)"),
-            WK("C", "show/hide calendars"),
-            WK("t", "theme"),
-            WK("r", "refresh / check mail"),
-            WK("?", "help"),
-            WK("q", "quit"),
-        ],
-        "g" if cal => vec![WK("g", "first hour"), WK("t", "next tab"), WK("T", "previous tab")],
-        "g" => vec![
-            WK("i", "all inboxes"),
-            WK("u", "unread"),
-            WK("f", "flagged"),
-            WK("A", "only with attachments"),
-            WK("s", "sent"),
-            WK("d", "drafts (Mail)"),
-            WK("D", "postponed drafts"),
-            WK("m", "go to mailbox"),
-            WK("r", "check for new mail"),
-            WK("a", "add event from mail"),
-            WK("x", "open link / HTML in browser"),
-            WK("l", "list links in message"),
-            WK("g", "top"),
-            WK("t", "next tab"),
-            WK("T", "previous tab"),
-        ],
-        "z" => vec![WK("t", "toggle conversations"), WK("a", "toggle quoted text"), WK("z", "center")],
-        "<C-w>" => vec![WK("h", "focus left"), WK("l", "focus right"), WK("w", "next pane"), WK("v", "split"), WK("o", "only this")],
-        "d" => vec![WK("d", if cal { "delete event" } else { "delete message" })],
-        "]" => vec![WK("]", "next message"), WK("e", "next event")],
-        "[" => vec![WK("[", "previous message"), WK("e", "previous event")],
-        "Z" => vec![WK("Z", "quit"), WK("Q", "quit")],
-        _ => vec![],
-    };
+    let entries = which_key_entries(&app.pending, app.focus == Focus::Cal);
     if entries.is_empty() {
         return;
     }
-    let col_w = 26u16;
-    let cols = ((area.width.saturating_sub(4)) / col_w).max(1);
+    let icons = app.icons.on;
+    let hue = |h: Hue| match h {
+        Hue::Blue => t.blue,
+        Hue::Green => t.green,
+        Hue::Yellow => t.yellow,
+        Hue::Orange => t.orange,
+        Hue::Purple => t.purple,
+        Hue::Aqua => t.aqua,
+        Hue::Red => t.red,
+        Hue::Grey => t.comment,
+    };
+    let sep = if icons { "➜" } else { "->" };
+    // special keys as which-key shows them
+    let label = |k: &'static str| -> &'static str {
+        match k {
+            "<Space>" if icons => "\u{f1050}",
+            "<Space>" => "SPC",
+            _ => k,
+        }
+    };
+    let key_w = entries.iter().map(|e| width(label(e.0))).max().unwrap_or(1);
+    let desc_w = entries.iter().map(|e| width(e.3)).max().unwrap_or(1);
+    let icon_w = if icons { 2 } else { 0 };
+    // " key ➜ icon desc "
+    let col_w = (1 + key_w + 1 + width(sep) + 1 + icon_w + desc_w + 1) as u16;
+    // leave room for the statusline and command line below, and some air above
+    let max_rows = (area.height.saturating_sub(6) * 2 / 3).max(4);
+    let cols = (entries.len() as u16).div_ceil(max_rows).max(1);
     let rows = (entries.len() as u16).div_ceil(cols);
+    let gap = 2u16;
+    let w = (cols * col_w + (cols - 1) * gap + 2).min(area.width.saturating_sub(2));
     let h = rows + 2;
-    let r = Rect { x: area.x, y: area.y + area.height.saturating_sub(h + 2), width: area.width, height: h };
+    let r = Rect {
+        x: area.x + area.width.saturating_sub(w + 1),
+        y: area.y + area.height.saturating_sub(h + 2),
+        width: w,
+        height: h.min(area.height),
+    };
     f.render_widget(Clear, r);
-    let title = format!("{} ", app.pending);
+    let keys = app.pending.replace("<Space>", "<leader>");
+    let kb = if icons { "\u{f030c} " } else { "" };
     let block = Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(t.border).bg(t.bg_float))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        // the same frame as the ":" popup
+        .border_style(Style::default().fg(t.accent).bg(t.bg_float))
         .style(t.float())
-        .title(Line::from(Span::styled(format!(" {title}"), Style::default().fg(t.purple).add_modifier(Modifier::BOLD))));
+        .title(Line::from(vec![
+            Span::styled(" ", Style::default()),
+            Span::styled(format!("{kb}{keys}"), Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(" ", Style::default()),
+        ]))
+        .title_bottom(Line::from(vec![
+            Span::styled(" esc ", Style::default().fg(t.orange)),
+            Span::styled("close ", Style::default().fg(t.comment)),
+        ]).right_aligned());
     let inner = block.inner(r);
     f.render_widget(block, r);
     let buf = f.buffer_mut();
+    let base = t.float();
     for (i, e) in entries.iter().enumerate() {
         let c = i as u16 / rows;
         let row = i as u16 % rows;
-        let x = inner.x + 2 + c * col_w;
+        let x0 = inner.x + c * (col_w + gap);
         let y = inner.y + row;
-        let kw = width(e.0) as u16;
-        put(buf, x, y, e.0, 9, Style::default().fg(t.orange).add_modifier(Modifier::BOLD));
-        put(buf, x + kw + 1, y, "→", 1, Style::default().fg(t.comment));
-        put(buf, x + kw + 3, y, e.1, (col_w - kw - 4) as usize, Style::default().fg(t.fg));
+        if x0 >= inner.x + inner.width || y >= inner.y + inner.height {
+            continue;
+        }
+        let room = (inner.x + inner.width - x0) as usize;
+        let mut x = x0 + 1;
+        let k = label(e.0);
+        x = put(buf, x, y, k, key_w, base.fg(t.orange).add_modifier(Modifier::BOLD));
+        x += (key_w - width(k)) as u16 + 1;
+        x = put(buf, x, y, sep, width(sep), base.fg(t.comment));
+        x += 1;
+        if icons {
+            put(buf, x, y, e.1, 1, base.fg(hue(e.2)));
+            x += 2;
+        }
+        let used = (x - x0) as usize;
+        let group = e.3.starts_with('+');
+        let ds = if group { base.fg(t.purple).add_modifier(Modifier::BOLD) } else { base.fg(t.fg) };
+        put(buf, x, y, e.3, room.saturating_sub(used + 1), ds);
     }
 }
 
