@@ -53,6 +53,11 @@ pub struct Config {
     /// instead of on the bottom line.
     pub cmdline_popup: bool,
     /// Open a new message in Insert mode (on the To: line). Default: Normal mode.
+    /// Messages: mark a chat read (in Messages, which may send read
+    /// receipts) once you open its conversation in termpost.
+    pub messages_mark_read: bool,
+    /// Seconds a deleted conversation waits (u undoes) before Messages deletes it.
+    pub messages_delete_delay: u64,
     pub compose_insert: bool,
 }
 
@@ -94,6 +99,8 @@ impl Default for Config {
             download_dir: None,
             cmdline_popup: true,
             compose_insert: false,
+            messages_mark_read: true,
+            messages_delete_delay: 10,
         }
     }
 }
@@ -102,6 +109,9 @@ impl Config {
     pub fn path() -> PathBuf {
         if let Some(d) = crate::demo::dir() {
             return d.join("config/config.toml");
+        }
+        if let Some(p) = std::env::var_os("TERMPOST_CONFIG") {
+            return PathBuf::from(p);
         }
         dirs::home_dir().unwrap_or_default().join(".config/termpost/config.toml")
     }

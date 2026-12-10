@@ -147,6 +147,7 @@ fn build(d: &Path) -> Result<()> {
         std::fs::create_dir_all(d.join(sub))?;
     }
     std::fs::write(d.join("cache/accounts.json"), serde_json::to_vec(&accounts())?)?;
+    build_messages(d).context("building the demo Messages")?;
     let theme = std::env::var("TERMPOST_DEMO_THEME").unwrap_or_else(|_| "gruvbox".into());
     std::fs::write(
         d.join("config/config.toml"),
@@ -747,6 +748,288 @@ pub fn cal_helper() -> Result<()> {
             }
             _ => emit(json!({"id": id, "ok": false, "cmd": cmd, "error": format!("unknown command {cmd}")})),
         }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Messages: a small chat.db (the columns termpost reads) and an address book
+
+const PH_PRIYA: &str = "+13525550141";
+const PH_MOM: &str = "+18135550172";
+const PH_JORDAN: &str = "+13525550118";
+const PH_MAYA: &str = "+13525550163";
+const PH_CHRIS: &str = "+17275550190";
+const SHORTCODE: &str = "72975";
+const PH_SHOP: &str = "+13525550104";
+
+fn chat_conn() -> Result<Connection> {
+    let d = dir().context("not in demo mode")?;
+    let c = Connection::open(d.join("Messages/chat.db"))?;
+    c.busy_timeout(std::time::Duration::from_millis(2000))?;
+    Ok(c)
+}
+
+/// Apple's time: nanoseconds since 2001.
+fn apple_ns(unix: i64) -> i64 {
+    (unix - 978_307_200) * 1_000_000_000
+}
+
+fn build_messages(d: &Path) -> Result<()> {
+    // contacts
+    std::fs::create_dir_all(d.join("AddressBook"))?;
+    let ab = Connection::open(d.join("AddressBook/AddressBook-v22.abcddb"))?;
+    ab.execute_batch(
+        "CREATE TABLE ZABCDRECORD (Z_PK INTEGER PRIMARY KEY, ZFIRSTNAME TEXT, ZLASTNAME TEXT, ZORGANIZATION TEXT, ZNICKNAME TEXT);
+         CREATE TABLE ZABCDPHONENUMBER (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZFULLNUMBER TEXT);
+         CREATE TABLE ZABCDEMAILADDRESS (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZADDRESS TEXT);",
+    )?;
+    let people: [(&str, &str, &str, &str, &str); 6] = [
+        ("Priya", "Raman", "", PH_PRIYA, PRIYA.1),
+        ("Helen", "Kim", "Mom", PH_MOM, MOM.1),
+        ("Jordan", "Lee", "", PH_JORDAN, JORDAN.1),
+        ("Maya", "Chen", "", PH_MAYA, MAYA.1),
+        ("Chris", "Novak", "", PH_CHRIS, CHRIS.1),
+        ("", "", "", PH_SHOP, ""),
+    ];
+    for (i, (first, last, nick, phone, email)) in people.iter().enumerate() {
+        let pk = i as i64 + 1;
+        let org = if first.is_empty() { "Corner Bookshop" } else { "" };
+        ab.execute("INSERT INTO ZABCDRECORD VALUES (?, ?, ?, ?, ?)", rusqlite::params![pk, first, last, org, nick])?;
+        ab.execute("INSERT INTO ZABCDPHONENUMBER (ZOWNER, ZFULLNUMBER) VALUES (?, ?)", rusqlite::params![pk, phone])?;
+        if !email.is_empty() {
+            ab.execute("INSERT INTO ZABCDEMAILADDRESS (ZOWNER, ZADDRESS) VALUES (?, ?)", rusqlite::params![pk, email])?;
+        }
+    }
+
+    std::fs::create_dir_all(d.join("Messages/Attachments"))?;
+    let c = Connection::open(d.join("Messages/chat.db"))?;
+    c.execute_batch(
+        "CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, service TEXT);
+         CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, style INTEGER, chat_identifier TEXT, service_name TEXT, display_name TEXT);
+         CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+         CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB, handle_id INTEGER DEFAULT 0,
+             service TEXT, date INTEGER, date_read INTEGER DEFAULT 0, date_delivered INTEGER DEFAULT 0, is_delivered INTEGER DEFAULT 1,
+             is_from_me INTEGER DEFAULT 0, is_read INTEGER DEFAULT 1, is_spam INTEGER DEFAULT 0, error INTEGER DEFAULT 0,
+             cache_has_attachments INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0, group_action_type INTEGER DEFAULT 0,
+             group_title TEXT, other_handle INTEGER DEFAULT 0, associated_message_guid TEXT, associated_message_type INTEGER DEFAULT 0,
+             associated_message_emoji TEXT, balloon_bundle_id TEXT, thread_originator_guid TEXT, date_edited INTEGER DEFAULT 0,
+             date_retracted INTEGER DEFAULT 0);
+         CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, message_date INTEGER);
+         CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, filename TEXT, transfer_name TEXT, mime_type TEXT, total_bytes INTEGER,
+             is_sticker INTEGER DEFAULT 0, hide_attachment INTEGER DEFAULT 0);
+         CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);",
+    )?;
+    let mut handle_ids = std::collections::HashMap::new();
+    for h in [PH_PRIYA, PH_MOM, PH_JORDAN, PH_MAYA, PH_CHRIS, SHORTCODE, PH_SHOP] {
+        c.execute("INSERT INTO handle (id, service) VALUES (?, 'iMessage')", [h])?;
+        handle_ids.insert(h, c.last_insert_rowid());
+    }
+    let chat = |c: &Connection, guid: &str, group: bool, ident: &str, service: &str, name: &str, members: &[&str]| -> Result<i64> {
+        c.execute(
+            "INSERT INTO chat (guid, style, chat_identifier, service_name, display_name) VALUES (?, ?, ?, ?, ?)",
+            rusqlite::params![guid, if group { 43 } else { 45 }, ident, service, name],
+        )?;
+        let id = c.last_insert_rowid();
+        for m in members {
+            c.execute("INSERT INTO chat_handle_join VALUES (?, ?)", rusqlite::params![id, handle_ids[m]])?;
+        }
+        Ok(id)
+    };
+    let priya = chat(&c, &format!("any;-;{PH_PRIYA}"), false, PH_PRIYA, "iMessage", "", &[PH_PRIYA])?;
+    let mom = chat(&c, &format!("any;-;{PH_MOM}"), false, PH_MOM, "iMessage", "", &[PH_MOM])?;
+    let lab = chat(&c, "any;+;chat418302", true, "chat418302", "iMessage", "Thesis Lab", &[PH_PRIYA, PH_JORDAN, PH_MAYA])?;
+    let chris = chat(&c, &format!("any;-;{PH_CHRIS}"), false, PH_CHRIS, "iMessage", "", &[PH_CHRIS])?;
+    let code = chat(&c, &format!("any;-;{SHORTCODE}"), false, SHORTCODE, "SMS", "", &[SHORTCODE])?;
+    let shop = chat(&c, &format!("any;-;{PH_SHOP}"), false, PH_SHOP, "SMS", "", &[PH_SHOP])?;
+
+    let mut n = 0;
+    // (chat, from: "" = me, minutes ago, text, read)
+    let mut put = |c: &Connection, chat: i64, from: &str, ago_min: i64, text: &str, read: bool| -> Result<String> {
+        n += 1;
+        let guid = format!("DEMO-{n:04}");
+        let ts = Local::now().timestamp() - ago_min * 60;
+        let me = from.is_empty();
+        let h = if me { 0 } else { handle_ids[from] };
+        c.execute(
+            "INSERT INTO message (guid, text, handle_id, service, date, date_read, is_from_me, is_read) VALUES (?, ?, ?, 'iMessage', ?, ?, ?, ?)",
+            rusqlite::params![guid, text, h, apple_ns(ts), if me { apple_ns(ts + 90) } else { 0 }, me, read || me],
+        )?;
+        let id = c.last_insert_rowid();
+        c.execute("INSERT INTO chat_message_join VALUES (?, ?, ?)", rusqlite::params![chat, id, apple_ns(ts)])?;
+        Ok(guid)
+    };
+    let react = |c: &Connection, chat: i64, from: &str, target: &str, kind: i64, ago_min: i64| -> Result<()> {
+        let ts = Local::now().timestamp() - ago_min * 60;
+        let h = if from.is_empty() { 0 } else { handle_ids[from] };
+        c.execute(
+            "INSERT INTO message (guid, handle_id, service, date, is_from_me, associated_message_guid, associated_message_type) VALUES (?, ?, 'iMessage', ?, ?, ?, ?)",
+            rusqlite::params![format!("R-{target}-{from}-{kind}"), h, apple_ns(ts), from.is_empty(), format!("p:0/{target}"), kind],
+        )?;
+        let id = c.last_insert_rowid();
+        c.execute("INSERT INTO chat_message_join VALUES (?, ?, ?)", rusqlite::params![chat, id, apple_ns(ts)])?;
+        Ok(())
+    };
+
+    // Priya: the paper
+    let d0 = 60 * 26;
+    put(&c, priya, PH_PRIYA, d0 + 40, "Did you see the referee report came back?", true)?;
+    put(&c, priya, "", d0 + 35, "Just read it. Mostly minor! Reviewer 2 wants the robustness table moved up", true)?;
+    let g = put(&c, priya, PH_PRIYA, d0 + 33, "Ha, as always. I can take that one tonight", true)?;
+    react(&c, priya, "", &g, 2001, d0 + 32)?;
+    put(&c, priya, PH_PRIYA, 95, "Coffee before the seminar? ☕️", true)?;
+    let g = put(&c, priya, "", 92, "Yes! 2:30 at the usual place?", true)?;
+    react(&c, priya, PH_PRIYA, &g, 2000, 91)?;
+    let g = put(&c, priya, PH_PRIYA, 18, "Running 5 min late, save me a seat", true)?;
+    let _ = g;
+
+    // Mom
+    put(&c, mom, PH_MOM, 60 * 50, "Are you coming home for the holidays?", true)?;
+    put(&c, mom, "", 60 * 49, "Planning on it! Flights look better on the 20th", true)?;
+    let g = put(&c, mom, PH_MOM, 60 * 49 - 5, "Wonderful. Dad says he will pick you up", true)?;
+    react(&c, mom, "", &g, 2000, 60 * 49 - 6)?;
+    let photo = d.join("Messages/Attachments/IMG_2041.jpg");
+    std::fs::write(&photo, pdf("photo", 2400))?;
+    let g = put(&c, mom, PH_MOM, 41, "", false)?;
+    c.execute("UPDATE message SET cache_has_attachments = 1 WHERE guid = ?", [&g])?;
+    c.execute(
+        "INSERT INTO attachment (filename, transfer_name, mime_type, total_bytes) VALUES (?, 'IMG_2041.jpg', 'image/jpeg', 2457600)",
+        [photo.to_string_lossy()],
+    )?;
+    let a = c.last_insert_rowid();
+    c.execute("INSERT INTO message_attachment_join SELECT ROWID, ? FROM message WHERE guid = ?", rusqlite::params![a, g])?;
+    put(&c, mom, PH_MOM, 40, "The tree is up! 🎄", false)?;
+
+    // Thesis Lab (group)
+    let g0 = put(&c, lab, PH_JORDAN, 60 * 3 + 20, "Practice talk moved to Thursday 4pm, room 220", true)?;
+    react(&c, lab, PH_MAYA, &g0, 2001, 60 * 3 + 18)?;
+    react(&c, lab, "", &g0, 2001, 60 * 3 + 15)?;
+    put(&c, lab, PH_MAYA, 60 * 3 + 10, "Can someone share the slides template?", true)?;
+    let g = put(&c, lab, "", 60 * 3, "Sent it to your email, Maya", true)?;
+    react(&c, lab, PH_MAYA, &g, 2000, 60 * 2 + 58)?;
+    let g = put(&c, lab, PH_PRIYA, 30, "Who's bringing snacks Thursday?", true)?;
+    let g2 = put(&c, lab, PH_JORDAN, 12, "Not it 😂", false)?;
+    c.execute("UPDATE message SET thread_originator_guid = ? WHERE guid = ?", [&g, &g2])?;
+    react(&c, lab, PH_PRIYA, &g2, 2003, 11)?;
+
+    // Chris, SMS
+    put(&c, chris, PH_CHRIS, 60 * 74, "Tennis Saturday?", true)?;
+    put(&c, chris, "", 60 * 73, "I'm in. 9am court 3", true)?;
+    let g = put(&c, chris, PH_CHRIS, 60 * 73 - 2, "Perfect, see you there", true)?;
+    c.execute("UPDATE message SET date_edited = date WHERE guid = ?", [&g])?;
+    put(&c, code, SHORTCODE, 60 * 30, "Your verification code is 481 203. Don't share it with anyone.", true)?;
+    put(&c, shop, PH_SHOP, 60 * 98, "Corner Bookshop: your order #5521 is ready for pickup.", true)?;
+    c.execute("UPDATE message SET service = 'SMS' WHERE ROWID IN (SELECT message_id FROM chat_message_join WHERE chat_id IN (?, ?))", rusqlite::params![code, shop])?;
+    Ok(())
+}
+
+fn chat_target(c: &Connection, chat: &crate::chat::db::Chat, text: &str, nth: usize) -> Result<(i64, String, bool)> {
+    let ids = chat.ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let ids = if ids.is_empty() { "0".into() } else { ids };
+    let mut st = c.prepare(&format!(
+        "SELECT m.ROWID, m.guid, m.is_from_me FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID
+         WHERE j.chat_id IN ({ids}) AND coalesce(m.text, '') = ? AND m.associated_message_type = 0 ORDER BY m.date DESC"
+    ))?;
+    let rows: Vec<(i64, String, bool)> = st.query_map([text], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.flatten().collect();
+    rows.into_iter().nth(nth).context("couldn't find that message")
+}
+
+pub fn chat_set_read(chat: &crate::chat::db::Chat, read: bool) -> Result<()> {
+    let c = chat_conn()?;
+    for id in &chat.ids {
+        if read {
+            c.execute("UPDATE message SET is_read = 1 WHERE ROWID IN (SELECT message_id FROM chat_message_join WHERE chat_id = ?)", [id])?;
+        } else {
+            c.execute(
+                "UPDATE message SET is_read = 0 WHERE ROWID = (SELECT max(m.ROWID) FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID
+                 WHERE j.chat_id = ? AND m.is_from_me = 0 AND m.associated_message_type = 0)",
+                [id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn chat_send(chat: &crate::chat::db::Chat, payload: &str, file: bool) -> Result<()> {
+    let c = chat_conn()?;
+    let chat_id = match chat.ids.first() {
+        Some(&id) => id,
+        None => {
+            let h = chat.handles.first().cloned().unwrap_or_default();
+            c.execute("INSERT INTO handle (id, service) VALUES (?, 'iMessage')", [&h])?;
+            let hid = c.last_insert_rowid();
+            c.execute("INSERT INTO chat (guid, style, chat_identifier, service_name, display_name) VALUES (?, 45, ?, 'iMessage', '')", rusqlite::params![format!("any;-;{h}"), h])?;
+            let id = c.last_insert_rowid();
+            c.execute("INSERT INTO chat_handle_join VALUES (?, ?)", rusqlite::params![id, hid])?;
+            id
+        }
+    };
+    let now = Local::now().timestamp();
+    let guid = format!("DEMO-S{}", now % 1_000_000 + c.query_row("SELECT count(*) FROM message", [], |r| r.get::<_, i64>(0))?);
+    let text = if file { String::new() } else { payload.to_string() };
+    c.execute(
+        "INSERT INTO message (guid, text, service, date, is_from_me, is_delivered, cache_has_attachments) VALUES (?, ?, 'iMessage', ?, 1, 1, ?)",
+        rusqlite::params![guid, text, apple_ns(now), file],
+    )?;
+    let mid = c.last_insert_rowid();
+    c.execute("INSERT INTO chat_message_join VALUES (?, ?, ?)", rusqlite::params![chat_id, mid, apple_ns(now)])?;
+    if file {
+        let p = PathBuf::from(payload);
+        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) as i64;
+        c.execute("INSERT INTO attachment (filename, transfer_name, mime_type, total_bytes) VALUES (?, ?, '', ?)", rusqlite::params![payload, name, size])?;
+        c.execute("INSERT INTO message_attachment_join VALUES (?, ?)", rusqlite::params![mid, c.last_insert_rowid()])?;
+    }
+    Ok(())
+}
+
+pub fn chat_delete(chat: &crate::chat::db::Chat) -> Result<()> {
+    let c = chat_conn()?;
+    for id in &chat.ids {
+        c.execute("DELETE FROM chat_message_join WHERE chat_id = ?", [id])?;
+    }
+    Ok(())
+}
+
+pub fn chat_react(chat: &crate::chat::db::Chat, text: &str, nth: usize, action: &str) -> Result<()> {
+    let c = chat_conn()?;
+    let (_, guid, _) = chat_target(&c, chat, text, nth)?;
+    let kind = crate::chat::TAPBACKS.iter().find(|t| t.2 == action).map(|t| t.0).unwrap_or(2006);
+    let emoji = if kind == 2006 { action } else { "" };
+    let target = format!("p:0/{guid}");
+    // like Messages: one reaction each; the same one again takes it back
+    let current: Option<(i64, String)> = c
+        .query_row(
+            "SELECT associated_message_type, coalesce(associated_message_emoji, '') FROM message WHERE is_from_me = 1 AND associated_message_guid = ? ORDER BY date DESC LIMIT 1",
+            [&target],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let kind = match current {
+        Some((k, e)) if k == kind && e == emoji => kind + 1000,
+        _ => kind,
+    };
+    let now = Local::now().timestamp();
+    c.execute(
+        "INSERT INTO message (guid, service, date, is_from_me, associated_message_guid, associated_message_type, associated_message_emoji) VALUES (?, 'iMessage', ?, 1, ?, ?, ?)",
+        rusqlite::params![format!("R-{now}-{guid}"), apple_ns(now), target, kind, emoji],
+    )?;
+    let mid = c.last_insert_rowid();
+    c.execute("INSERT INTO chat_message_join VALUES (?, ?, ?)", rusqlite::params![chat.ids.first().copied().unwrap_or(0), mid, apple_ns(now)])?;
+    Ok(())
+}
+
+pub fn chat_edit(chat: &crate::chat::db::Chat, text: &str, nth: usize, new: &str, unsend: bool) -> Result<()> {
+    let c = chat_conn()?;
+    let (id, _, mine) = chat_target(&c, chat, text, nth)?;
+    if !mine {
+        anyhow::bail!("you can only change your own messages");
+    }
+    let now = apple_ns(Local::now().timestamp());
+    if unsend {
+        c.execute("UPDATE message SET text = NULL, date_edited = ? WHERE ROWID = ?", rusqlite::params![now, id])?;
+    } else {
+        c.execute("UPDATE message SET text = ?, date_edited = ? WHERE ROWID = ?", rusqlite::params![new, now, id])?;
     }
     Ok(())
 }

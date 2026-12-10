@@ -34,6 +34,10 @@ pub enum AppMsg {
     Body { id: i64, parsed: Option<Parsed> },
     Action { label: String, result: Result<String, String> },
     Accounts(Vec<Account>),
+    /// Messages' database changed.
+    ChatChanged,
+    /// The actions Messages offers on a message (for the emoji tapback picker).
+    ChatActions(Result<Vec<String>, String>),
 }
 
 // ---------------------------------------------------------------------------
@@ -44,6 +48,7 @@ pub enum Layout {
     Mail,
     Cal,
     Split,
+    Chat,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,6 +58,7 @@ pub enum Focus {
     Reader,
     Cal,
     Compose,
+    Chat,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -173,6 +179,13 @@ pub enum PickValue {
     Link(String),
     /// Save these attachments (message id, index) to the downloads folder.
     SaveAttachments(Vec<(i64, usize)>),
+    /// Messages: a tapback (by the name Messages gives it), more emoji, a
+    /// recipient for a new message, a file to open, a chat to go to.
+    ChatReact(String),
+    ChatMoreReactions,
+    ChatTo(String),
+    ChatFile(PathBuf),
+    ChatGo(String),
 }
 
 pub struct PickItem {
@@ -236,6 +249,8 @@ fn fuzzy(q: &str, s: &str) -> Option<i64> {
 
 pub enum Confirm {
     Send(Draft),
+    /// Unsend one of my messages in Messages.
+    Unsend { chat: crate::chat::db::Chat, text: String, nth: usize, preview: String },
     DeleteEvent(Event),
     Quit,
 }
@@ -371,6 +386,9 @@ pub struct UiRects {
     pub compose_text: Rect,
     /// How far the help (`?`) can scroll at the current size.
     pub help_max: usize,
+    /// Messages: the chat list and the conversation.
+    pub chat_list: Rect,
+    pub chat_thread: Rect,
 }
 
 pub struct App {
@@ -395,6 +413,7 @@ pub struct App {
     pub composer: Option<Composer>,
     pub mail: Option<MailState>,
     pub cal: CalState,
+    pub chat: Option<crate::chat::pane::ChatState>,
     pub rects: UiRects,
     pub dirty: bool,
     pub last_clock: u32,
@@ -439,7 +458,11 @@ impl App {
             tx,
             rx,
             layout,
-            focus: if layout == Layout::Cal { Focus::Cal } else { Focus::List },
+            focus: match layout {
+                Layout::Cal => Focus::Cal,
+                Layout::Chat => Focus::Chat,
+                _ => Focus::List,
+            },
             last_mail_focus: Focus::List,
             mode: Mode::Normal,
             input: String::new(),
@@ -453,6 +476,7 @@ impl App {
             editor_job: None,
             composer: None,
             mail: None,
+            chat: None,
             cal: CalState {
                 client: None,
                 granted: None,
@@ -482,6 +506,8 @@ impl App {
                 compose: Rect::default(),
                 compose_text: Rect::default(),
                 help_max: usize::MAX,
+                chat_list: Rect::default(),
+                chat_thread: Rect::default(),
             },
             dirty: true,
             last_clock: 0,
@@ -500,11 +526,14 @@ impl App {
         if let Some(e) = cfg_err {
             app.notify(e, Level::Error);
         }
-        if layout != Layout::Cal {
-            app.init_mail();
-        }
-        if layout != Layout::Mail {
-            app.init_cal();
+        match layout {
+            Layout::Chat => app.init_chat(),
+            Layout::Mail => app.init_mail(),
+            Layout::Cal => app.init_cal(),
+            Layout::Split => {
+                app.init_mail();
+                app.init_cal();
+            }
         }
         app
     }
@@ -869,7 +898,7 @@ impl App {
         true
     }
 
-    fn spawn_action<F>(&mut self, label: &str, f: F)
+    pub(crate) fn spawn_action<F>(&mut self, label: &str, f: F)
     where
         F: FnOnce() -> anyhow::Result<String> + Send + 'static,
     {
@@ -2032,6 +2061,10 @@ impl App {
 
     /// Terminal cursor shape for the compose pane (None = hidden).
     pub fn cursor_shape(&self) -> Option<VMode> {
+        if self.focus == Focus::Chat {
+            let c = self.chat.as_ref()?;
+            return (c.focus == crate::chat::pane::ChatFocus::Input && matches!(self.popup, Popup::None) && self.mode == Mode::Normal).then_some(c.input.mode);
+        }
         let c = self.composer.as_ref()?;
         (self.focus == Focus::Compose && matches!(self.popup, Popup::None) && self.mode == Mode::Normal).then_some(c.ed.mode)
     }
@@ -2433,6 +2466,9 @@ impl App {
             }
             AppMsg::Action { label, result } => {
                 self.busy = self.busy.saturating_sub(1);
+                if let Some(c) = self.chat.as_mut() {
+                    c.reload_due = Some(Instant::now() + Duration::from_millis(300));
+                }
                 match result {
                     Ok(_) => self.notify(label, Level::Ok),
                     Err(e) => {
@@ -2446,6 +2482,15 @@ impl App {
                 }
             }
             AppMsg::Cal(c) => self.handle_cal(c),
+            AppMsg::ChatChanged => {
+                if let Some(c) = self.chat.as_mut() {
+                    c.reload_due = Some(Instant::now() + Duration::from_millis(200));
+                }
+            }
+            AppMsg::ChatActions(r) => match r {
+                Ok(a) => self.chat_emoji_picker(a),
+                Err(e) => self.notify(format!("Messages: {e}"), Level::Error),
+            },
         }
     }
 
@@ -2502,6 +2547,7 @@ impl App {
     /// Timers: debounced reloads, mark-as-read, clock.
     pub fn tick(&mut self) {
         self.poll_outbox();
+        self.chat_tick();
         let now = Instant::now();
         if let Some(m) = self.mail.as_mut() {
             if m.reload_due.map(|t| now >= t).unwrap_or(false) {
@@ -2616,6 +2662,24 @@ impl App {
             MouseEventKind::ScrollUp => -1,
             _ => 0,
         };
+        if dir != 0 && (inside(self.rects.chat_list) || inside(self.rects.chat_thread)) {
+            self.focus = Focus::Chat;
+            if inside(self.rects.chat_list) {
+                self.chat_move(dir);
+            } else {
+                self.chat_scroll(-dir * 3);
+            }
+            self.dirty = true;
+            return;
+        }
+        if let MouseEventKind::Down(MouseButton::Left) = ev.kind {
+            if inside(self.rects.chat_list) || inside(self.rects.chat_thread) {
+                self.focus = Focus::Chat;
+                self.chat_click(x, y);
+                self.dirty = true;
+                return;
+            }
+        }
         if dir != 0 {
             if inside(self.rects.compose) {
                 self.focus = Focus::Compose;
@@ -2734,6 +2798,9 @@ impl App {
                 Resp::Unhandled => {}
             }
         }
+        if self.focus == Focus::Chat && self.pending.is_empty() && self.chat_input_key(&key) {
+            return;
+        }
         if key == "u" && self.pending.is_empty() && self.outbox_watch.iter().any(|w| !w.sending) && self.undo_send() {
             return;
         }
@@ -2771,6 +2838,7 @@ impl App {
         match self.focus {
             Focus::Cal => self.cal_key(&seq),
             Focus::Compose => {}
+            Focus::Chat => self.chat_key(&seq, count),
             _ => self.mail_key(&seq, count),
         }
     }
@@ -2788,22 +2856,27 @@ impl App {
             "<C-w>o" | "<C-w>q" => self.set_layout(if self.focus == Focus::Cal { Layout::Cal } else { Layout::Mail }),
             "<Space>m" => self.set_layout(Layout::Mail),
             "<Space>k" | "<Space>c" => self.set_layout(Layout::Cal),
+            "<Space>i" => self.set_layout(Layout::Chat),
             "gt" => {
                 let next = match self.layout {
                     Layout::Mail => Layout::Cal,
                     Layout::Cal => Layout::Split,
-                    Layout::Split => Layout::Mail,
+                    Layout::Split => Layout::Chat,
+                    Layout::Chat => Layout::Mail,
                 };
                 self.set_layout(next);
             }
             "gT" => {
                 let prev = match self.layout {
-                    Layout::Mail => Layout::Split,
+                    Layout::Mail => Layout::Chat,
                     Layout::Cal => Layout::Mail,
                     Layout::Split => Layout::Cal,
+                    Layout::Chat => Layout::Split,
                 };
                 self.set_layout(prev);
             }
+            "<C-w>h" | "<C-h>" if self.focus == Focus::Chat => self.chat_focus(crate::chat::pane::ChatFocus::List),
+            "<C-w>l" | "<C-l>" if self.focus == Focus::Chat => self.chat_focus(crate::chat::pane::ChatFocus::Thread),
             "<C-w>h" | "<C-h>" => self.focus_dir(-1),
             "<C-w>l" | "<C-l>" => self.focus_dir(1),
             "<C-w>w" => self.focus_dir(2),
@@ -2828,6 +2901,10 @@ impl App {
             "<Space>n" => self.new_event(false, "", ""),
             "<Space>d" => self.open_drafts_picker(),
             "<Space>r" => {
+                if self.chat.is_some() {
+                    self.chat_reload();
+                    self.chat_load_thread();
+                }
                 if self.mail.is_some() {
                     self.check_mail();
                 }
@@ -2849,6 +2926,7 @@ impl App {
                 }
             }
             "<Space>q" => self.quit = true,
+            "<Space><Space>" | "<Space>f" if self.layout == Layout::Chat => self.open_chat_picker(),
             "<Space><Space>" | "<Space>f" => self.open_mailbox_picker(),
             _ => return false,
         }
@@ -2861,13 +2939,13 @@ impl App {
         match l {
             Layout::Mail => {
                 self.init_mail();
-                if self.focus == Focus::Cal {
+                if matches!(self.focus, Focus::Cal | Focus::Chat) {
                     self.focus = self.last_mail_focus;
                 }
             }
             Layout::Cal => {
                 self.init_cal();
-                if self.focus != Focus::Cal {
+                if !matches!(self.focus, Focus::Cal | Focus::Chat | Focus::Compose) {
                     self.last_mail_focus = self.focus;
                 }
                 self.focus = Focus::Cal;
@@ -2875,6 +2953,16 @@ impl App {
             Layout::Split => {
                 self.init_mail();
                 self.init_cal();
+                if self.focus == Focus::Chat {
+                    self.focus = self.last_mail_focus;
+                }
+            }
+            Layout::Chat => {
+                self.init_chat();
+                if !matches!(self.focus, Focus::Cal | Focus::Chat | Focus::Compose) {
+                    self.last_mail_focus = self.focus;
+                }
+                self.focus = Focus::Chat;
             }
         }
         if let Some(m) = self.mail.as_mut() {
@@ -3177,7 +3265,7 @@ impl App {
                 }
                 _ => {}
             },
-            Focus::Cal | Focus::Compose => {}
+            Focus::Cal | Focus::Compose | Focus::Chat => {}
         }
     }
 
@@ -3363,6 +3451,11 @@ impl App {
                 _ => self.popup = Popup::EventDetail(e),
             },
             Popup::Confirm(c) => match c {
+                Confirm::Unsend { chat, text, nth, preview } => match key {
+                    "y" | "<CR>" => self.chat_do_unsend(chat, text, nth),
+                    "n" | "q" | "<Esc>" => {}
+                    _ => self.popup = Popup::Confirm(Confirm::Unsend { chat, text, nth, preview }),
+                },
                 Confirm::Quit => {
                     if matches!(key, "y" | "<CR>" | "<C-c>") {
                         self.quit = true;
@@ -3440,6 +3533,10 @@ impl App {
                         _ => self.popup = Popup::Picker(p),
                     },
                     "<CR>" => {
+                        let typed_handle = p.title.starts_with("New message") && !p.query.trim().is_empty() && looks_like_handle(&p.query);
+                        if typed_handle && (filtered.is_empty() || p.query.chars().filter(|c| c.is_ascii_digit()).count() >= 7 || p.query.contains('@')) {
+                            return self.chat_start_new(&p.query);
+                        }
                         let Some(&i) = filtered.get(p.sel) else {
                             self.popup = Popup::Picker(p);
                             return;
@@ -3473,6 +3570,9 @@ impl App {
 
     fn pick(&mut self, v: PickValue) {
         match v {
+            PickValue::ChatReact(_) | PickValue::ChatMoreReactions | PickValue::ChatTo(_) | PickValue::ChatFile(_) | PickValue::ChatGo(_) => {
+                self.chat_pick(v)
+            }
             PickValue::Scope(s) => {
                 if self.layout == Layout::Cal {
                     self.set_layout(Layout::Mail);
@@ -3574,7 +3674,9 @@ impl App {
         }
         match key {
             "<Esc>" | "<C-c>" => {
-                if self.mode == Mode::Search {
+                if self.mode == Mode::Search && self.layout == Layout::Chat {
+                    self.chat_live_filter("");
+                } else if self.mode == Mode::Search {
                     if let Some(m) = self.mail.as_mut() {
                         m.filter.clear();
                     }
@@ -3592,6 +3694,11 @@ impl App {
                         self.cmd_history.push(s.clone());
                     }
                     self.run_command(&s);
+                } else if self.layout == Layout::Chat {
+                    let n = self.chat.as_ref().map(|c| c.visible().len()).unwrap_or(0);
+                    if !s.is_empty() {
+                        self.notify(format!("{n} chats match “{s}” — Esc in the list clears"), Level::Info);
+                    }
                 } else {
                     let n = self.mail.as_ref().map(|m| m.rows.len()).unwrap_or(0);
                     if !s.is_empty() {
@@ -3601,7 +3708,9 @@ impl App {
             }
             "<BS>" => {
                 if self.input.is_empty() {
-                    if self.mode == Mode::Search {
+                    if self.mode == Mode::Search && self.layout == Layout::Chat {
+                        self.chat_live_filter("");
+                    } else if self.mode == Mode::Search {
                         if let Some(m) = self.mail.as_mut() {
                             m.filter.clear();
                         }
@@ -3639,6 +3748,9 @@ impl App {
             return;
         }
         let q = self.input.clone();
+        if self.layout == Layout::Chat {
+            return self.chat_live_filter(&q);
+        }
         if let Some(m) = self.mail.as_mut() {
             m.filter = q;
             m.sel = 0;
@@ -3693,6 +3805,9 @@ impl App {
                 self.compose_new(arg)
             }
             "mail" | "m" => self.set_layout(Layout::Mail),
+            "messages" | "msgs" | "imessage" | "texts" | "chat" | "chats" | "sms" => self.set_layout(Layout::Chat),
+            "text" | "msg" if !arg.is_empty() => self.chat_start_new(arg),
+            "attach" | "sendfile" => self.chat_send_file(arg),
             "cal" | "calendar" | "k" => self.set_layout(Layout::Cal),
             "split" | "vs" | "vsplit" | "sp" => self.set_layout(Layout::Split),
             "only" | "on" => self.set_layout(if self.focus == Focus::Cal { Layout::Cal } else { Layout::Mail }),
@@ -3823,6 +3938,16 @@ fn discard_unused(job: EditorJob) {
     }
 }
 
+/// A phone number or an address, typed as a recipient.
+fn looks_like_handle(s: &str) -> bool {
+    let s = s.trim();
+    if s.contains('@') {
+        return s.contains('.') && !s.contains(' ');
+    }
+    let digits = s.chars().filter(|c| c.is_ascii_digit()).count();
+    digits >= 3 && s.chars().all(|c| c.is_ascii_digit() || " +-().".contains(c))
+}
+
 fn is_prefix(seq: &str) -> bool {
     matches!(seq, "g" | "d" | "z" | "Z" | "]" | "[" | "<C-w>" | "<Space>")
 }
@@ -3918,6 +4043,9 @@ pub const EX_COMMANDS: &[(&str, &str)] = &[
     ("attachments", "only messages with attachments, on / off"),
     ("threads", "conversations on / off"),
     ("mail", "mail only"),
+    ("messages", "Apple Messages"),
+    ("text", "new text message (:text +1 555 123 4567)"),
+    ("attach", "Messages: send a file to this chat (:attach ~/photo.jpg)"),
     ("cal", "calendar only"),
     ("split", "mail and calendar side by side"),
     ("only", "only the focused pane"),

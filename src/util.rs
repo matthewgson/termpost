@@ -376,7 +376,7 @@ impl Icons {
                 "fwd" => "󰒊",
                 "dot" => "●",
                 "mail" => "󰇮",
-                "cal" => "",
+                "cal" => "\u{f0e17}",
                 "clock" => "󰥔",
                 "loc" => "󰍎",
                 "people" => "󰡉",
@@ -394,6 +394,7 @@ impl Icons {
                 "repeat" => "󰑖",
                 "theme" => "󰏘",
                 "outbox" => "󰅗",
+                "chat" => "󰍩",
                 _ => "•",
             }
         } else {

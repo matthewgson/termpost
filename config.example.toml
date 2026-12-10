@@ -70,6 +70,15 @@ hidden_mailboxes = ["Conversation History", "Journal", "Tasks", "Notes", "Outbox
 # type). true = start a new message in Insert mode on the To: line.
 # compose_insert = false
 
+# Messages: once you open a conversation (l / Enter, or start typing), mark
+# it read in Messages too. Messages may then send read receipts.
+# messages_mark_read = true
+
+# Messages: dd deletes the conversation after this many seconds; u in the
+# chat list takes it back until then. Messages then keeps it in Recently
+# Deleted for 30 days.
+# messages_delete_delay = 10
+
 # Plain-text signatures by sending address. Mail.app adds the signature you
 # chose in Mail's settings when sending natively, so set these only for
 # addresses that have no Mail signature.

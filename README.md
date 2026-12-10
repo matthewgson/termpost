@@ -1,7 +1,8 @@
 # termpost
 
-A fast, vim-flavoured terminal client for **Apple Mail** and **Apple
-Calendar** on macOS, with a JSON command line that AI agents can use.
+A fast, vim-flavoured terminal client for **Apple Mail**, **Apple
+Calendar** and **Apple Messages** on macOS, with a JSON command line that AI
+agents can use.
 
 ![Reading mail in termpost: moving through the inbox, opening a conversation, unfolding quotes, flagging, archiving and deleting, and undoing both with u](docs/media/mail.gif)
 
@@ -23,6 +24,7 @@ third-party mail clients. termpost never sees a password or an OAuth token.
 | Reading mail | Mail's own SQLite index and `.emlx` files, read-only, in milliseconds |
 | Mail actions | Mail.app via JavaScript for Automation (send, reply, archive, flag, move…), in the background |
 | Calendar | EventKit through a small Swift helper embedded in the binary |
+| Messages | Messages' own `chat.db`, read-only; sending through Messages.app, and reactions, edits, unsending and read state through its accessibility interface, with Messages.app kept hidden |
 | Writing | a built-in vim-style compose pane; drafts are plain-text files with headers |
 
 * **Looks like Apple Mail**: a sidebar with Favorites and accounts, a
@@ -34,6 +36,10 @@ third-party mail clients. termpost never sees a password or an OAuth token.
   (`Up`), a LazyVim-style which-key menu for `<Space>`, `g`, `z` and
   `<C-w>`, and a lualine-style statusline.
   `cmdline_popup = false` puts the command line back on the bottom row.
+* **Messages**: iMessage, SMS and RCS conversations with contact names,
+  reactions, replies, attachments and read receipts. Send text and files,
+  react with a tapback, edit or unsend your own messages, and mark chats
+  read or unread, while Messages.app stays hidden.
 * **Split view**: mail and calendar side by side, or the calendar in its
   own herdr pane.
 * **Undo**: `u` takes back a delete, archive, move, junk, flag or read
@@ -181,6 +187,13 @@ saved twice; a different file with the same name gets ` (1)` added.
 `Tab` cycle events · `Enter`/`K` details · `o` new event · `O` new all-day ·
 `e` edit · `dd` delete · `<Space>C` show/hide calendars.
 
+**Messages** (`<Space>i`, `gt`, or `termpost messages`): `j/k` chats ·
+`l`/`Enter` open · `i` write (`Enter` sends, `Alt-Enter` new line) · `w` new
+message · in a conversation, `j/k` choose a message, then `t` react · `e`
+edit · `u` unsend · `Enter`/`D` open or save its attachment · `U` read/unread
+· `/` filter · `dd` delete a conversation (`u` takes it back for 10 s;
+then it is in Messages' Recently Deleted for 30 days) · `:attach <file>` send a file.
+
 **Commands**: `:compose [to]`, `:search <text>`, `:mb <mailbox>`, `:view
 week`, `:goto 2026-12-25`, `:event <title>`, `:theme [name]`, `:outbox`,
 `:herdr`, `:config`, `:q`.
@@ -316,10 +329,17 @@ termpost outbox                       # queued / failed
 termpost cancel 3fa9c1                # within the undo delay
 termpost events --days 3
 termpost event add --title "1:1" --start "tomorrow 3pm" --end "tomorrow 3:30pm"
+termpost chats --unread               # Messages conversations
+termpost texts "Ada Lovelace" --limit 20
+termpost text --to "+1 555 0100" --body "Running 5 min late"
+termpost react "Ada Lovelace" --message <guid> --with heart
+termpost chat read "Ada Lovelace"     # also: unread, edit, unsend, save, delete, cancel
 ```
 
-Sends from the command line go through the same outbox and the same undo
-delay as the TUI, so you can cancel an agent's message before it leaves.
+Mail sends from the command line go through the same outbox and the same
+undo delay as the TUI, so you can cancel an agent's message before it leaves.
+Deleting a conversation waits the same way (`termpost chat cancel ID`). Texts
+go out at once, as in Messages, so AGENTS.md asks agents to confirm them first.
 `termpost --help` has the full reference, and [AGENTS.md](AGENTS.md) (also
 printed by `termpost agent-guide`) is a short guide written for agents.
 
@@ -372,7 +392,21 @@ can use. Run [`demo/bench.py`](demo/bench.py) to measure on your Mac.
 * EventKit can't invite attendees or send RSVPs. Invitations show everyone's
   status, and you reply in Mail.app or Calendar.app.
 * Mail's database is Apple's private format and may change with macOS
-  updates.
+  updates. So is Messages' `chat.db`.
+* Messages: termpost needs Full Disk Access for your terminal to read
+  `chat.db`, and Accessibility permission for reactions, edits, unsending,
+  read/unread and deleting. These work through Messages.app's own interface, so a
+  future Messages update can break them.
+* Messages: replying inside a thread isn't possible while Messages.app is
+  hidden; replies go to the conversation. A text can't be called back once
+  sent, except by unsending it within 2 minutes (iMessage only).
+* Messages: reactions, edits, unsending, read/unread and deleting need
+  Messages.app to have a window that has been on screen once since it
+  started (it can be hidden after that). If you close Messages' window or
+  restart it, open it once and hide it with ⌘H. Acting on a chat Messages
+  isn't showing takes a few seconds while termpost switches to it, in the
+  background.
+* Chats Messages filed as junk aren't listed, as in Messages itself.
 
 ## License
 

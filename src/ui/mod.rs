@@ -1,4 +1,5 @@
 pub mod cal;
+pub mod chat;
 pub mod composer;
 pub mod mail;
 
@@ -30,6 +31,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.rects.cal = Rect::default();
     app.rects.compose = Rect::default();
     app.rects.compose_text = Rect::default();
+    app.rects.chat_list = Rect::default();
+    app.rects.chat_thread = Rect::default();
 
     let rows = RLayout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).split(area);
     tabline(f.buffer_mut(), app, rows[0]);
@@ -43,6 +46,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             let event = matches!(app.composer.as_ref().map(|c| &c.job), Some(crate::app::EditorJob::Event(_)));
             if app.layout == Layout::Cal || (event && app.layout == Layout::Split) {
                 cal::draw(f, app, cols[0]);
+            } else if app.layout == Layout::Chat {
+                chat::draw(f, app, cols[0]);
             } else {
                 mail::draw(f, app, cols[0]);
             }
@@ -57,7 +62,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
     } else {
         if app.focus == Focus::Compose {
-            app.focus = if app.layout == Layout::Cal { Focus::Cal } else { Focus::List };
+            app.focus = match app.layout {
+                Layout::Cal => Focus::Cal,
+                Layout::Chat => Focus::Chat,
+                _ => Focus::List,
+            };
         }
         draw_main(f, app, main);
     }
@@ -71,6 +80,7 @@ fn draw_main(f: &mut Frame, app: &mut App, main: Rect) {
     match app.layout {
         Layout::Mail => mail::draw(f, app, main),
         Layout::Cal => cal::draw(f, app, main),
+        Layout::Chat => chat::draw(f, app, main),
         Layout::Split => {
             let w = ((main.width as f32) * app.cfg.split_ratio.clamp(0.2, 0.8)) as u16;
             let cols = RLayout::horizontal([Constraint::Length(w), Constraint::Length(1), Constraint::Min(10)]).split(main);
@@ -145,7 +155,13 @@ fn tabline(buf: &mut Buffer, app: &App, r: Rect) {
     let t = &app.theme;
     let base = if t.transparent { Style::default() } else { Style::default().bg(t.bg_dark) };
     fill(buf, r, base);
-    let tabs = [(Layout::Mail, app.icons.get("mail"), "Mail"), (Layout::Cal, app.icons.get("cal"), "Calendar"), (Layout::Split, "󰯌", "Split")];
+    let texts = app.chat.as_ref().map(|c| c.unread()).unwrap_or(0);
+    let tabs = [
+        (Layout::Mail, app.icons.get("mail"), "Mail".to_string()),
+        (Layout::Cal, app.icons.get("cal"), "Calendar".to_string()),
+        (Layout::Split, "󰯌", "Split".to_string()),
+        (Layout::Chat, app.icons.get("chat"), if texts > 0 { format!("Messages {texts}") } else { "Messages".to_string() }),
+    ];
     let mut x = r.x;
     for (l, icon, name) in tabs {
         let active = app.layout == l;
@@ -193,7 +209,18 @@ fn statusline(buf: &mut Buffer, app: &App, r: Rect) {
     let c_style = Style::default().bg(t.status_c).fg(t.fg_dim);
     fill(buf, r, c_style);
     let composer = app.composer.as_ref().filter(|_| app.focus == Focus::Compose);
+    let chat_input = app
+        .chat
+        .as_ref()
+        .filter(|c| app.focus == Focus::Chat && c.focus == crate::chat::pane::ChatFocus::Input)
+        .map(|c| c.input.mode);
     let (mode_name, mode_col) = match (app.mode, &app.popup, composer) {
+        (Mode::Normal, Popup::None, None) if chat_input.is_some() => match chat_input.unwrap() {
+            VMode::Insert => ("INSERT", t.mode_insert),
+            VMode::Replace => ("REPLACE", t.red),
+            m @ (VMode::Visual | VMode::VisualLine) => (m.label(), t.mode_visual),
+            _ => ("NORMAL", t.mode_normal),
+        },
         (Mode::Search, _, _) => ("SEARCH", t.mode_visual),
         (Mode::Command, _, _) => ("COMMAND", t.mode_command),
         (_, Popup::Picker(_), _) => ("PICKER", t.mode_insert),
@@ -236,6 +263,19 @@ fn statusline(buf: &mut Buffer, app: &App, r: Rect) {
             d.push_str(" [+]");
         }
         (format!(" {} {} ", app.icons.get("drafts"), c.title()), d)
+    } else if app.focus == Focus::Chat {
+        let c = app.chat.as_ref();
+        let n = c.map(|c| c.visible().len()).unwrap_or(0);
+        let unread = c.map(|c| c.unread()).unwrap_or(0);
+        let name = c.and_then(|c| c.thread_chat()).map(|x| x.name.clone()).unwrap_or_default();
+        let mut d = format!(" {n} chats");
+        if unread > 0 {
+            d.push_str(&format!(" · {unread} unread"));
+        }
+        if let Some(f) = c.map(|c| c.filter.clone()).filter(|f| !f.is_empty()) {
+            d.push_str(&format!(" · {} “{f}”", app.icons.get("search")));
+        }
+        (format!(" {} {} ", app.icons.get("chat"), if name.is_empty() { "Messages".to_string() } else { trunc(&name, 30) }), d)
     } else if app.focus == Focus::Cal || app.layout == Layout::Cal {
         let title = match app.cal.view {
             CalView::Day => app.cal.cursor.format("%a %b %-d, %Y").to_string(),
@@ -291,6 +331,9 @@ fn statusline(buf: &mut Buffer, app: &App, r: Rect) {
         } else {
             format!("{} sending in {left}s · u undo ", app.icons.get("outbox"))
         };
+    }
+    if let Some(left) = app.chat_delete_countdown() {
+        busy = format!("{} deleting in {left}s · u undo ", app.icons.get("trash"));
     }
     let right_a = format!(" {} {clock} ", app.icons.get("clock"));
     let right_b = if pos.is_empty() { String::new() } else { format!(" {pos} ") };
@@ -590,6 +633,7 @@ fn which_key_entries(pending: &str, cal: bool) -> Vec<WK> {
             WK("d", "\u{f0dc8}", Orange, "Drafts (termpost + Mail)"),
             WK("m", "\u{f01f0}", Blue, "Mail only"),
             WK("c", "\u{f0e17}", Green, "Calendar only"),
+            WK("i", "\u{f0369}", Aqua, "Messages"),
             WK("s", "\u{f0bcc}", Aqua, "Split: mail | calendar"),
             WK("e", "\u{f06fd}", Aqua, "Toggle sidebar"),
             WK("C", "\u{f00f1}", Green, "Show / hide calendars"),
@@ -742,11 +786,11 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("<Space>", "leader menu (which-key)"),
             (":", "command line  (:q :compose :search :view week :goto 2026-12-25 :theme …)"),
             ("  <Tab> <S-Tab>", "  in :, pick a command / argument    <Up> <Down> history"),
-            ("gt / gT", "next / previous tab: Mail · Calendar · Split"),
+            ("gt / gT", "next / previous tab: Mail · Calendar · Split · Messages"),
             ("<C-h> <C-l>", "move focus between panes (also <C-w>h/l/w)"),
             ("<Space>s", "split view: mail left, calendar right"),
             ("<Space>e", "toggle sidebar"),
-            ("c  <Space>c", "calendar only     <Space>m  mail only"),
+            ("c  <Space>c", "calendar only     <Space>m  mail only     <Space>i  Messages"),
             ("w  <Space>w / <Space>n", "write mail (compose) / new event"),
             ("? ", "this help        q  quit (list / calendar)"),
         ],
@@ -806,6 +850,27 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "Messages  (<Space>i · :messages)",
+        &[
+            ("j k  gg G  <C-d> <C-u>", "next / previous chat — or message, in the conversation"),
+            ("l  <CR> / h  <Esc>", "open the conversation / back to the chats"),
+            ("i a o", "write in this chat: <CR> sends, <M-CR> new line, <Esc> normal mode (vim keys)"),
+            ("w", "new message to a contact, number or address   (:text +1 555 0100)"),
+            ("t", "react to the chosen message: ❤️ 👍 👎 😂 ‼️ ❓ or a recent emoji"),
+            ("e", "edit your message (iMessage, within 15 minutes)"),
+            ("u", "unsend your message (within 2 minutes; asks first)"),
+            ("<CR> / D", "open / save the message's attachment or link"),
+            ("U", "mark the chat read / unread"),
+            ("dd  u", "in the chat list: delete the conversation (after messages_delete_delay s) · undo"),
+            ("/  <Space><Space>", "filter chats · jump to a chat"),
+            (":attach <file>", "send a file to this chat"),
+            ("", "Messages stays hidden: termpost uses it in the background. Opening a"),
+            ("", "conversation marks it read in Messages (messages_mark_read in the config)."),
+            ("", "Reactions, edits, unsending and read state need Accessibility permission for"),
+            ("", "your terminal. Replying in a thread isn't possible while Messages is hidden."),
+        ],
+    ),
+    (
         "Compose pane (vim)",
         &[
             ("", "Opens beside the mail list (where the calendar is in split view)."),
@@ -858,6 +923,14 @@ fn confirm(f: &mut Frame, app: &App, t: &Theme, area: Rect, c: &Confirm) {
     let key = |k: &str, d: &str| vec![Span::styled(format!(" {k} "), Style::default().fg(t.bg_float).bg(t.orange).add_modifier(Modifier::BOLD)), Span::styled(format!(" {d}   "), Style::default().fg(t.fg))];
     let (title, mut lines, keys): (&str, Vec<Line>, Vec<Span>) = match c {
         Confirm::Quit => ("Quit", vec![Line::from("Quit termpost?")], [key("y", "quit"), key("n", "cancel")].concat()),
+        Confirm::Unsend { preview, .. } => (
+            "Unsend",
+            vec![
+                Line::from("Unsend this message? It disappears for everyone on recent Apple devices."),
+                Line::from(Span::styled(format!("“{preview}”"), t.dim())),
+            ],
+            [key("y", "unsend"), key("n", "cancel")].concat(),
+        ),
         Confirm::DeleteEvent(e) => {
             let mut k = vec![key("y", if e.recurring { "this occurrence" } else { "delete" })];
             if e.recurring {

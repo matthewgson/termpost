@@ -26,7 +26,7 @@ use std::{
 
 pub const COMMANDS: &[&str] = &[
     "accounts", "mailboxes", "list", "search", "read", "save", "drafts", "draft", "send", "outbox", "cancel", "mark", "calendars", "events", "event",
-    "themes", "agent-guide",
+    "themes", "agent-guide", "chats", "texts", "text", "react", "chat",
 ];
 
 pub const HELP: &str = r#"termpost — command line (JSON output, made for scripts and AI agents)
@@ -82,6 +82,26 @@ CALENDAR
                      [--calendar NAME] [--location L] [--notes N] [--url U] [--alerts 10m,1h]
   termpost event delete ID [--occurrence TS] [--future]
         DATE/WHEN: today | tomorrow | YYYY-MM-DD [HH:MM | 3pm]
+
+MESSAGES (Apple Messages: iMessage, SMS, RCS)
+  termpost chats [--unread] [--query TEXT] [--limit N]     conversations, newest first
+  termpost texts CHAT [--limit N] [--mark-read]            a conversation's messages, oldest first
+        CHAT: a chat id from `chats`, a phone number or address, or a name
+  termpost text --to CHAT|NUMBER|ADDRESS (--body TEXT | --body-file PATH | --body -) [--file PATH]
+        send now (Messages has no undo window), in the background
+  termpost react CHAT --message GUID --with heart|like|dislike|laugh|emphasize|question|EMOJI
+        a tapback on one message (guids come from `texts`); the same one again removes it
+  termpost chat read CHAT | chat unread CHAT              mark the conversation read / unread
+  termpost chat edit CHAT --message GUID (--body TEXT | --body-file PATH | --body -)
+        change one of your iMessages (within 15 minutes of sending)
+  termpost chat unsend CHAT --message GUID                take back one of your iMessages (within 2 minutes)
+  termpost chat save CHAT --message GUID [--name FILE] [--to DIR]
+        copy the message's attachments to DIR (default ~/Downloads)
+  termpost chat delete CHAT [--delay SECS | --now]
+        delete the conversation after messages_delete_delay (10 s), like dd in the TUI;
+        Messages then keeps it in Recently Deleted for 30 days
+  termpost chat cancel ID                                 stop a pending delete
+  termpost chat deletes                                   pending deletes
 
 OTHER
   termpost themes                      colour schemes for the TUI
@@ -197,6 +217,11 @@ fn dispatch(cmd: &str, rest: &[String], cfg: &Config) -> Result<Value> {
         "event" => event_cmd(rest),
         "themes" => Ok(json!(crate::theme::THEMES.iter().map(|(n, d)| json!({"name": n, "description": d})).collect::<Vec<_>>())),
         "agent-guide" => Ok(Value::String(AGENT_GUIDE.to_string())),
+        "chats" => chats_cmd(rest),
+        "texts" => texts_cmd(rest),
+        "text" => text_cmd(rest),
+        "react" => react_cmd(rest),
+        "chat" => chat_cmd(rest, cfg),
         _ => bail!("unknown command {cmd}"),
     }
 }
@@ -851,5 +876,312 @@ fn event_cmd(rest: &[String]) -> Result<Value> {
             Ok(json!({"deleted": id}))
         }
         _ => bail!("usage: termpost event add|delete … (see termpost --help)"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+
+use crate::chat::{
+    actions as chat_actions,
+    contacts as chat_contacts,
+    db::{self as chat_db, Chat},
+};
+
+fn chat_json(c: &Chat) -> Value {
+    json!({
+        "id": c.guid, "name": c.name, "group": c.group, "service": c.service,
+        "people": c.handles, "unread": c.unread,
+        "last": {"date": iso(c.last_ts), "text": c.last_text, "from_me": c.last_from_me},
+    })
+}
+
+fn find_chat(chats: &[Chat], q: &str) -> Result<Chat> {
+    let q = q.trim();
+    if let Some(c) = chats.iter().find(|c| c.guid == q) {
+        return Ok(c.clone());
+    }
+    let k = chat_contacts::key(q);
+    if !k.is_empty() {
+        if let Some(c) = chats.iter().find(|c| !c.group && c.handles.iter().any(|h| chat_contacts::key(h) == k)) {
+            return Ok(c.clone());
+        }
+    }
+    let ql = q.to_lowercase();
+    let hits: Vec<&Chat> = chats.iter().filter(|c| c.name.to_lowercase() == ql).collect();
+    let hits = if hits.is_empty() { chats.iter().filter(|c| c.name.to_lowercase().contains(&ql)).collect() } else { hits };
+    match hits.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => bail!("no conversation matches “{q}” (see `termpost chats`)"),
+        many => bail!("“{q}” matches {} conversations: {} — use the id", many.len(), many.iter().take(5).map(|c| format!("{} ({})", c.name, c.guid)).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+fn load_chats() -> Result<Vec<Chat>> {
+    let c = chat_db::open()?;
+    chat_db::chats(&c, &chat_contacts::book())
+}
+
+fn chats_cmd(rest: &[String]) -> Result<Value> {
+    let a = Args::parse(rest, &["limit", "query"])?;
+    let limit = a.num("limit", 30)?;
+    let q = a.get("query").map(|s| s.to_lowercase());
+    let out: Vec<Value> = load_chats()?
+        .iter()
+        .filter(|c| !a.flag("unread") || c.unread > 0)
+        .filter(|c| q.as_ref().map(|q| c.name.to_lowercase().contains(q) || c.last_text.to_lowercase().contains(q) || c.handles.iter().any(|h| h.contains(q.as_str()))).unwrap_or(true))
+        .take(limit)
+        .map(chat_json)
+        .collect();
+    Ok(json!(out))
+}
+
+fn texts_cmd(rest: &[String]) -> Result<Value> {
+    let a = Args::parse(rest, &["limit"])?;
+    let q = a.pos.first().ok_or_else(|| anyhow!("usage: termpost texts CHAT [--limit N]"))?;
+    let chats = load_chats()?;
+    let chat = find_chat(&chats, q)?;
+    let conn = chat_db::open()?;
+    let book = chat_contacts::book();
+    let msgs = chat_db::messages(&conn, &chat, a.num("limit", 40)?, &book)?;
+    let out: Vec<Value> = msgs
+        .iter()
+        .map(|m| {
+            let from = if m.from_me { "me".to_string() } else { chat_contacts::name_for(&book, &m.handle) };
+            let mut v = json!({"guid": m.guid, "date": iso(m.ts), "from": from, "from_me": m.from_me, "text": m.text});
+            if !m.from_me {
+                v["handle"] = json!(m.handle);
+            }
+            if let Some(s) = &m.system {
+                v["event"] = json!(s);
+            }
+            if !m.reactions.is_empty() {
+                v["reactions"] = json!(m.reactions.iter().map(|r| json!({"emoji": r.emoji, "from": if r.from.is_empty() { "me".to_string() } else { chat_contacts::name_for(&book, &r.from) }})).collect::<Vec<_>>());
+            }
+            if !m.atts.is_empty() {
+                v["attachments"] = json!(m.atts.iter().map(|x| json!({"name": x.name, "path": x.path, "mime": x.mime, "size": x.size, "downloaded": x.path.exists()})).collect::<Vec<_>>());
+            }
+            if !m.reply_to.is_empty() {
+                v["reply_to"] = json!(m.reply_to);
+            }
+            if m.edited {
+                v["edited"] = json!(true);
+            }
+            if m.unsent {
+                v["unsent"] = json!(true);
+            }
+            if m.from_me && m.failed {
+                v["failed"] = json!(true);
+            }
+            v
+        })
+        .collect();
+    if a.flag("mark-read") && chat.unread > 0 {
+        chat_actions::set_read(&chat, true)?;
+    }
+    Ok(json!({"chat": chat_json(&chat), "messages": out}))
+}
+
+fn text_cmd(rest: &[String]) -> Result<Value> {
+    let a = Args::parse(rest, &["to", "body", "body-file", "file"])?;
+    let to = a.get("to").ok_or_else(|| anyhow!("usage: termpost text --to CHAT|NUMBER|ADDRESS --body TEXT [--file PATH]"))?;
+    let mut body = match (a.get("body"), a.get("body-file")) {
+        (Some("-"), _) | (_, Some("-")) => {
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s)?;
+            s
+        }
+        (Some(b), _) => b.replace("\\n", "\n"),
+        (None, Some(p)) => std::fs::read_to_string(compose::expand(p)).with_context(|| format!("reading {p}"))?,
+        (None, None) => String::new(),
+    };
+    body = body.trim_end().to_string();
+    let file = a.get("file").map(compose::expand);
+    if body.is_empty() && file.is_none() {
+        bail!("nothing to send: give --body or --file");
+    }
+    if let Some(f) = &file {
+        if !f.is_file() {
+            bail!("no such file: {}", f.display());
+        }
+    }
+    let chats = load_chats()?;
+    let (chat, new) = match find_chat(&chats, to) {
+        Ok(c) => (c, false),
+        Err(e) => {
+            let digits = to.chars().filter(|c| c.is_ascii_digit()).count();
+            if !(to.contains('@') || digits >= 3) {
+                return Err(e);
+            }
+            (Chat { handles: vec![to.trim().to_string()], name: to.trim().to_string(), ..Default::default() }, true)
+        }
+    };
+    if !body.is_empty() {
+        if new {
+            chat_actions::send_new(to, &body)?;
+        } else {
+            chat_actions::send(&chat, &body, false)?;
+        }
+    }
+    if let Some(f) = &file {
+        if new && body.is_empty() {
+            bail!("start a new conversation with text first (--body)");
+        }
+        let target = if new { load_chats().ok().and_then(|cs| find_chat(&cs, to).ok()).unwrap_or(chat.clone()) } else { chat.clone() };
+        chat_actions::send(&target, &f.to_string_lossy(), true)?;
+    }
+    Ok(json!({"sent": true, "to": chat.name, "chat": if new { Value::Null } else { json!(chat.guid) }, "text": body, "file": file}))
+}
+
+fn react_cmd(rest: &[String]) -> Result<Value> {
+    let a = Args::parse(rest, &["message", "with"])?;
+    let q = a.pos.first().ok_or_else(|| anyhow!("usage: termpost react CHAT --message GUID --with heart"))?;
+    let guid = a.get("message").ok_or_else(|| anyhow!("--message GUID (from `termpost texts`)"))?;
+    let with = a.get("with").unwrap_or("heart");
+    let action = match with.to_lowercase().as_str() {
+        "heart" | "love" | "❤️" | "❤" => "Heart",
+        "like" | "thumbsup" | "thumbs-up" | "👍" => "Thumbs up",
+        "dislike" | "thumbsdown" | "thumbs-down" | "👎" => "Thumbs down",
+        "laugh" | "haha" | "😂" => "Ha ha!",
+        "emphasize" | "!!" | "‼️" => "Exclamation mark",
+        "question" | "?" | "❓" => "Question mark",
+        _ => with,
+    };
+    let chats = load_chats()?;
+    let chat = find_chat(&chats, q)?;
+    let conn = chat_db::open()?;
+    let msgs = chat_db::messages(&conn, &chat, 400, &chat_contacts::book())?;
+    let i = msgs.iter().position(|m| m.guid == guid).ok_or_else(|| anyhow!("message {guid} isn't among the last 400 in that chat"))?;
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let nth = msgs[i + 1..].iter().filter(|m| !m.is_system() && !m.unsent && norm(&m.text) == norm(&msgs[i].text)).count();
+    chat_actions::react(&chat, &chat_actions::Which { text: &msgs[i].text, nth }, action)?;
+    Ok(json!({"reacted": action, "message": guid, "chat": chat.guid}))
+}
+
+/// The message `guid` in `chat`, and how the helper tells it apart:
+/// (messages, its index, how many later messages have the same text).
+fn find_text(chat: &Chat, guid: &str) -> Result<(Vec<chat_db::Msg>, usize, usize)> {
+    let conn = chat_db::open()?;
+    let msgs = chat_db::messages(&conn, chat, 400, &chat_contacts::book())?;
+    let i = msgs.iter().position(|m| m.guid == guid).ok_or_else(|| anyhow!("message {guid} isn't among the last 400 in that chat"))?;
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let nth = msgs[i + 1..].iter().filter(|m| !m.is_system() && !m.unsent && norm(&m.text) == norm(&msgs[i].text)).count();
+    Ok((msgs, i, nth))
+}
+
+fn body_arg(a: &Args) -> Result<String> {
+    let b = match (a.get("body"), a.get("body-file")) {
+        (Some("-"), _) | (_, Some("-")) => {
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s)?;
+            s
+        }
+        (Some(b), _) => b.replace("\\n", "\n"),
+        (None, Some(p)) => std::fs::read_to_string(compose::expand(p)).with_context(|| format!("reading {p}"))?,
+        (None, None) => String::new(),
+    };
+    Ok(b.trim_end().to_string())
+}
+
+fn chat_cmd(rest: &[String], cfg: &Config) -> Result<Value> {
+    const USAGE: &str = "usage: termpost chat read|unread|edit|unsend|save|delete|cancel|deletes … (see termpost --help)";
+    let sub = rest.first().map(String::as_str).ok_or_else(|| anyhow!(USAGE))?;
+    let a = Args::parse(&rest[1..], &["message", "body", "body-file", "name", "to", "delay"])?;
+    match sub {
+        "cancel" => {
+            let id = a.pos.first().ok_or_else(|| anyhow!("usage: termpost chat cancel ID"))?;
+            let q = chat_actions::cancel_delete(id)?;
+            return Ok(json!({"cancelled": q.id, "chat": q.chat, "name": q.name}));
+        }
+        "deletes" => {
+            return Ok(json!(chat_actions::pending_deletes().iter().map(|(q, st)| json!({
+                "id": q.id, "chat": q.chat, "name": q.name, "deletes_at": iso(q.due), "status": st,
+            })).collect::<Vec<_>>()));
+        }
+        _ => {}
+    }
+    let q = a.pos.first().ok_or_else(|| anyhow!("usage: termpost chat {sub} CHAT …"))?;
+    let chats = load_chats()?;
+    let chat = find_chat(&chats, q)?;
+    let need_msg = || a.get("message").ok_or_else(|| anyhow!("--message GUID (from `termpost texts`)"));
+    match sub {
+        "read" | "unread" => {
+            chat_actions::set_read(&chat, sub == "read")?;
+            Ok(json!({"chat": chat.guid, "name": chat.name, "read": sub == "read"}))
+        }
+        "edit" | "unsend" => {
+            let guid = need_msg()?;
+            let (msgs, i, nth) = find_text(&chat, guid)?;
+            let m = &msgs[i];
+            if !m.from_me {
+                bail!("that message isn't yours: you can only {sub} your own messages");
+            }
+            if m.unsent {
+                bail!("that message was already unsent");
+            }
+            let age = chrono::Utc::now().timestamp() - m.ts;
+            let which = chat_actions::Which { text: &m.text, nth };
+            if sub == "edit" {
+                if age > 15 * 60 {
+                    bail!("Messages only allows edits within 15 minutes of sending");
+                }
+                let body = body_arg(&a)?;
+                if body.is_empty() {
+                    bail!("give the new text with --body");
+                }
+                chat_actions::edit(&chat, &which, &body)?;
+                Ok(json!({"edited": guid, "chat": chat.guid, "text": body}))
+            } else {
+                if age > 2 * 60 {
+                    bail!("Messages only allows unsending within 2 minutes of sending");
+                }
+                chat_actions::unsend(&chat, &which)?;
+                Ok(json!({"unsent": guid, "chat": chat.guid}))
+            }
+        }
+        "save" => {
+            let guid = need_msg()?;
+            let (msgs, i, _) = find_text(&chat, guid)?;
+            let dir = match a.get("to") {
+                Some(d) => compose::expand(d),
+                None => msg::downloads_dir(cfg),
+            };
+            let atts: Vec<_> = msgs[i].atts.iter().filter(|x| a.get("name").map(|n| n == x.name).unwrap_or(true)).collect();
+            if atts.is_empty() {
+                bail!("{}", if a.get("name").is_some() { "no attachment by that name" } else { "that message has no attachments" });
+            }
+            std::fs::create_dir_all(&dir)?;
+            let mut saved = vec![];
+            let mut missing = vec![];
+            for x in atts {
+                if !x.path.exists() {
+                    missing.push(x.name.clone());
+                    continue;
+                }
+                let dest = msg::free_path(&dir, &x.name, Some(&x.path));
+                if !dest.exists() {
+                    std::fs::copy(&x.path, &dest).with_context(|| format!("copying {}", x.name))?;
+                }
+                saved.push(dest.to_string_lossy().into_owned());
+            }
+            if saved.is_empty() {
+                bail!("Messages hasn't downloaded {} yet: open the chat in Messages to get it", missing.join(", "));
+            }
+            Ok(json!({"saved": saved, "not_downloaded": missing}))
+        }
+        "delete" => {
+            if a.flag("now") {
+                chat_actions::delete_chat(&chat)?;
+                return Ok(json!({"deleted": chat.guid, "name": chat.name}));
+            }
+            let delay = match a.get("delay") {
+                Some(d) => d.parse().map_err(|_| anyhow!("--delay wants seconds"))?,
+                None => cfg.messages_delete_delay,
+            };
+            let q = chat_actions::queue_delete(&chat, delay)?;
+            Ok(json!({"queued": q.id, "chat": q.chat, "name": q.name, "deletes_at": iso(q.due),
+                      "note": "termpost chat cancel ID stops it until then; Messages keeps deleted chats in Recently Deleted for 30 days"}))
+        }
+        _ => bail!(USAGE),
     }
 }

@@ -1,5 +1,6 @@
 mod app;
 mod cal;
+mod chat;
 mod cli;
 mod config;
 mod demo;
@@ -33,6 +34,7 @@ USAGE:
     termpost mail       mail only
     termpost cal        calendar only
     termpost split      mail | calendar side by side
+    termpost messages   Apple Messages
     termpost herdr      mail here, calendar in a new herdr pane to the right
     termpost demo       try it on made-up mail and events (no permissions needed)
 
@@ -58,6 +60,10 @@ fn main() -> anyhow::Result<()> {
         // detached worker for one queued message (see mail/outbox.rs)
         return mail::outbox::deliver(args.get(2).map(String::as_str).unwrap_or(""));
     }
+    if arg == "__chat-delete" {
+        // detached worker for one queued Messages delete (see chat/actions.rs)
+        return chat::actions::run_queued_delete(args.get(2).map(String::as_str).unwrap_or(""));
+    }
     if cli::COMMANDS.contains(&arg.as_str()) {
         std::process::exit(cli::run(&arg, &args[2..], cfg));
     }
@@ -73,6 +79,7 @@ fn main() -> anyhow::Result<()> {
         "mail" | "m" => Layout::Mail,
         "cal" | "calendar" | "c" => Layout::Cal,
         "split" | "s" => Layout::Split,
+        "messages" | "msgs" | "chat" | "texts" | "imessage" => Layout::Chat,
         "bench" => return bench(cfg),
         "herdr" => {
             spawn_herdr_calendar_pane(&cfg)?;
@@ -149,6 +156,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
             terminal.clear()?;
         }
         if app.quit {
+            // conversations deleted with dd whose undo delay hasn't run out
+            app.chat_run_deletes(true);
             return Ok(());
         }
     }

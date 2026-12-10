@@ -90,10 +90,43 @@ termpost event add --title "1:1 with Ada" --start "tomorrow 3pm" --end "tomorrow
 termpost event delete <id> [--occurrence <ts>] [--future]   # ids and occurrences come from `events`
 ```
 
+## Messages (iMessage, SMS)
+
+```sh
+termpost chats --unread                        # conversations, newest first ("id", "name", "people")
+termpost texts "Ada Lovelace" --limit 30       # a chat's messages, oldest first (CHAT: id, name or number)
+termpost texts "any;-;+15550100" --mark-read   # ...and mark it read
+termpost text --to "Ada Lovelace" --body "On my way"         # sends at once
+termpost text --to "+1 555 0100" --body "Hi" --file ~/a.pdf  # a number not yet in `chats` works too
+termpost react "Ada Lovelace" --message <guid> --with heart  # guids come from `texts`
+termpost chat read "Ada Lovelace"              # or: chat unread
+termpost chat edit "Ada Lovelace" --message <guid> --body "Thursday, not Tuesday"   # yours, within 15 min
+termpost chat unsend "Ada Lovelace" --message <guid>        # yours, within 2 min
+termpost chat save "Ada Lovelace" --message <guid> --to /tmp  # its attachments ("saved": paths)
+termpost chat delete "Ada Lovelace"            # after a 10 s undo delay ("queued": id)
+termpost chat cancel <id>                      # stop it until then; `chat deletes` lists pending ones
+```
+
+* A text goes out **immediately**: there is no outbox and no undo delay.
+  Always show the user the recipient and the exact text first, unless they
+  told you to send it.
+* `texts` doesn't mark anything read unless you pass `--mark-read` (the
+  sender may see a read receipt).
+* `react` with the same tapback again removes it.
+* `chat delete` waits out the same undo delay as `dd` in the TUI
+  (`messages_delete_delay`, 10 s); report the `queued` id so the user can
+  `termpost chat cancel` it. Messages then keeps the conversation in Recently
+  Deleted for 30 days. Ask before deleting; `--now` skips the delay.
+* Reactions, edits, unsending, read/unread and deleting go through Messages'
+  own window while it stays hidden, and need Accessibility permission for the
+  terminal. If termpost says the window isn't ready, ask the user to open
+  Messages once and hide it again (⌘H).
+
 ## Etiquette
 
 * Confirm recipients and content with the user before `send` unless they
   told you to send. Prefer `draft` when unsure.
-* Don't send to addresses you haven't seen in the user's mail or instructions.
+* Don't send to addresses or numbers you haven't seen in the user's mail,
+  messages or instructions.
 * After sending, report the `queued` id so the user can `termpost cancel` it
   during the undo window.
