@@ -30,7 +30,8 @@ third-party mail clients. termpost never sees a password or an OAuth token.
 * **Looks like Apple Mail**: a sidebar with Favorites and accounts, a
   three-line message list, and conversations with folded quotes.
 * **Looks like Apple Calendar**: Day, Week, Month, Year and Agenda views,
-  a mini-month, calendar colours and a red now-line.
+  a mini-month, calendar colours and a red now-line. `Enter` on a Zoom,
+  Teams, Meet or Webex event joins the call.
 * **Feels like Neovim**: `hjkl`, counts, `gg`/`G`, `dd`, `za`, `:`
   commands in a LazyVim-style popup with completion (`Tab`) and history
   (`Up`), a LazyVim-style which-key menu for `<Space>`, `g`, `z` and
@@ -84,7 +85,9 @@ events written in the compose pane as a few `Field: value` lines.
 `<C-h>`/`<C-l>` move between panes, and the focused pane is drawn in the
 accent colour. `:` opens a command popup where `Tab` completes commands and
 their arguments, and `<Space>` shows every leader key in a which-key menu.
-`<Space>t` previews 23 colour schemes as you scroll.
+`<Space>t` previews 23 colour schemes as you scroll. To quit, press `<Space>qq` (or
+`:q`, `ZZ`); `q` alone doesn't quit, so a stray keypress can't close
+termpost.
 
 ![Split view with mail and calendar, moving focus between panes, the command popup completing a theme name, the which-key leader menu, then previewing themes](docs/media/split.gif)
 
@@ -163,6 +166,17 @@ files) and the first file's name at the start of the preview.
 **Reader**: `j/k` scroll · `J/K` next/previous message in the conversation ·
 `za` show/hide quoted text · `h`/`q` back.
 
+**Copying text**: `v` in the reader shows a cursor. Move it to where the
+text starts with `h j k l w b e 0 ^ $ { } gg G` and the page keys, or click
+there, then press `v` again to select (or `V` for whole lines). `o` jumps to
+the other end of the selection and `ip` takes the whole paragraph. `y` copies
+it to the system clipboard and leaves the cursor at its start; `Esc` goes
+back to the cursor, and `Esc` again leaves. Dragging with the mouse selects too, and
+the selection is copied when you let go, as with a terminal's own selection.
+termpost captures the mouse, so the terminal can't select by itself; most
+terminals (Ghostty included) still do their own selection with `Shift` held
+down.
+
 **Links**: links are highlighted in the text, HTML mail included, and a click
 opens one in your browser. Without a mouse (or inside tmux), `Tab`/`Shift-Tab`
 move between the links of the open conversation and the statusline shows
@@ -175,17 +189,28 @@ Links are shown as their real destination but opened through Safe Links;
 and a conversation with several messages lists them all at the top, with who
 sent each one and when. Click a name to open it, or the download button next
 to it to save it to your Downloads folder (`download_dir` in the config).
-From the keyboard, `Tab` reaches attachments as well as links: `Enter` opens
-the chosen one and `D` saves it; `D` with nothing chosen saves every
-attachment in the conversation. `A` lists them (`Enter` opens, `Ctrl-S`
+From the keyboard, `Tab` in the message list goes to the reader with the
+first attachment chosen; `]a` / `[a` move between attachments (skipping
+links) and `Tab` in the reader cycles through links and attachments. `Enter`
+opens the chosen attachment in its app (also in a draft, where `Enter`
+otherwise continues writing) and `D` saves it; `D` with nothing chosen saves
+every attachment in the conversation. `A` lists them (`Enter` opens, `Ctrl-S`
 saves). Attachments Mail hasn't downloaded yet ("on server") are fetched
 through Mail in the background. A file that is already in Downloads is not
 saved twice; a different file with the same name gets ` (1)` added.
 
 **Calendar**: `1-5` (or `D W M Y A`) day / week / month / year / agenda ·
 `h/l` day · `j/k` time (or week) · `H/L` previous/next period · `t` today ·
-`Tab` cycle events · `Enter`/`K` details · `o` new event · `O` new all-day ·
+`Tab` cycle events · `K` details · `o` new event · `O` new all-day ·
 `e` edit · `dd` delete · `<Space>C` show/hide calendars.
+
+Events with a video call show 󰕧 and the service. `Enter` on one joins it:
+termpost finds the join link among the invite's links (unwrapping Outlook
+Safe Links) and opens Zoom and Teams meetings straight in their app when it
+is installed (`meetings_in_app = false` for the browser), the others in the
+browser. On an event without a call, `Enter` shows the details. `gx` opens
+the event's meeting or link, and `<Space>j`, from any tab, joins the meeting
+that is on now (from 15 minutes before it starts).
 
 **Messages** (`<Space>i`, `gt`, or `termpost messages`): `j/k` chats ·
 `l`/`Enter` open · `i` write (`Enter` sends, `Alt-Enter` new line) · `w` new
@@ -223,8 +248,11 @@ calendar.
 
 The pane is a small vim: Normal, Insert, Replace, Visual and Visual-line
 modes, counts, motions (`w b e f t % { }`…), operators with motions and text
-objects (`ciw`, `dap`, `yi(`…), registers (`"+y` uses the macOS clipboard),
-`.`, `u`/`<C-r>`, `/` search and `:%s/old/new/g`. The cursor is a bar in
+objects (`ciw`, `dap`, `yi(`…), registers, `.`, `u`/`<C-r>`, `/` search and
+`:%s/old/new/g`. `y` also copies to the macOS clipboard, and `p` pastes
+what you copied in another app since; deletes stay in termpost's registers
+(`yank_to_clipboard = false` keeps yanks in termpost too; `"+y` / `"+p` always
+use the clipboard). The cursor is a bar in
 Insert mode and a block in Normal mode. A message opens in Normal mode
 (`compose_insert = true` in the config starts new ones in Insert mode on the
 To: line). `?` lists the keys.
@@ -267,8 +295,19 @@ After `:wq` (or `ZZ`), choose what happens next:
 
 Drafts you saved in Mail.app (on the Mac, iPhone or the web) are listed under
 `<Space>d` too. `Enter` on a message in a Drafts mailbox does the same thing:
-it opens the draft in the compose pane. When you send it, the Mail.app copy is
-deleted.
+it opens the draft in the compose pane. To send a draft as it is, press `S`
+on it instead (in the list or while reading it): the send popup above shows
+its recipients, subject and first lines, `y` sends it and `e` still opens it
+for editing. When you send it, the Mail.app copy is deleted.
+
+`<Space>` and the other which-key menus (`g`, `z`, `d`, `[`, `]`) show what
+applies where you are: the draft's `S` on a draft, the calendar's keys in the
+calendar, the Messages keys in Messages.
+
+The bottom line lists the main keys for where you are (the list, the reader,
+a draft, the calendar, a Messages conversation…), and after `g`, `z` or
+`<Space>` it lists the keys that can follow, before the which-key popup
+opens. `key_hints = false` turns it off.
 
 The quoted original below your text is for reference. Mail.app adds its own
 quote of the original when the message is sent, so edits to the quote are not
@@ -308,6 +347,12 @@ before Mail is hidden. For AeroSpace, add to `~/.aerospace.toml`:
     run = 'move-node-to-workspace mail'
 ```
 
+When you open a Mail draft here, termpost works on a copy and keeps the link.
+Opening the same Mail draft again continues that copy. If the Mail draft was
+replaced in the meantime (an agent's `draft --replace`), was sent, or is gone,
+`<Space>d` marks the copy "out of date", and sending it takes a second `y`
+after a warning that names the newer version's recipients.
+
 Events are edited the same way, with `Title:`, `Calendar:`, `Start:`,
 `End:`, `All-day:`, `Location:`, `URL:` and `Alerts:` headers, then notes.
 
@@ -324,6 +369,7 @@ termpost read 123456 --thread
 termpost draft --reply 123456 --body "Thanks, Thursday works."
 termpost drafts                       # termpost's and Mail.app's drafts
 termpost send --draft 123456          # send a draft saved in Mail.app
+termpost delete-draft 123456          # move a Mail.app draft to Trash
 termpost send --to ada@example.com --subject "Report" --body-file body.txt --attach report.pdf
 termpost outbox                       # queued / failed
 termpost cancel 3fa9c1                # within the undo delay

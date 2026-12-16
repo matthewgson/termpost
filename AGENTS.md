@@ -49,9 +49,36 @@ termpost drafts                         # termpost drafts ("draft": path) and Ma
 termpost draft --draft 123456           # copy Mail draft 123456 into an editable file
 termpost send --draft 123456 --wait     # send a Mail draft as it is
 termpost send --draft ~/…/drafts/x.eml  # send a termpost draft file (after editing it)
+termpost draft --reply-all 123 --body-file b.txt --save-to-mail --replace 104868  # save anew, drop the old one
+termpost delete-draft 104868            # a Mail draft to Trash (or a termpost draft file by path)
 ```
 
-A Mail draft that is sent this way is removed from its Drafts folder.
+A Mail draft that is sent this way is removed from its Drafts folder. To
+revise a draft you saved with `--save-to-mail`, save the new version with
+`--replace OLD_ID` so the stale one doesn't stay behind; the result's
+`replaced` is the old id (`replace_error` if it couldn't be removed).
+`delete-draft` only acts on messages in a Drafts mailbox. Both wait (up to
+10 s) until Mail's index has caught up, so `drafts` right after is accurate;
+if it hadn't, `delete-draft` returns `"gone_from_drafts": false` and
+`--replace` a `replace_note`.
+
+When the user opens a Mail draft in the TUI, termpost works on a copy (a
+termpost draft with `"mail_draft": <id>`). In `drafts`, each termpost draft
+has a `status`:
+
+* `local`: a termpost draft of its own.
+* `live`: a copy of a Mail draft that is still in Drafts.
+* `replaced`: that Mail draft was replaced with `--replace`
+  (`replaced_by` is the newer id).
+* `sent`: the Mail draft is gone and a message with this subject was sent
+  since (`sent_id`).
+* `orphaned`: the Mail draft is gone for another reason.
+
+The last three are out of date, and their `note` says why. Don't report them
+as pending, and don't send them: `send --draft PATH` refuses an out-of-date
+copy unless you add `--force`, and the TUI asks twice. `open_in_termpost`
+(a pid) means the user has it open in the compose pane; `delete-draft PATH`
+refuses then, because the pane would save it again.
 
 Send:
 
@@ -89,6 +116,10 @@ termpost event add --title "1:1 with Ada" --start "tomorrow 3pm" --end "tomorrow
                    --calendar "Work" --location "Room 220" --alerts 10m
 termpost event delete <id> [--occurrence <ts>] [--future]   # ids and occurrences come from `events`
 ```
+
+An event with a video call has `"meeting": {"service": "Zoom", "url": …}`:
+the join link found among the URL, location and notes (Safe Links unwrapped),
+so you don't have to pick it out of the invite text.
 
 ## Messages (iMessage, SMS)
 

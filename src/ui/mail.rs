@@ -401,7 +401,7 @@ fn reader(buf: &mut Buffer, app: &mut App, r: Rect) {
         let n = all_att.len();
         lines.push(Line::from(vec![
             Span::styled(format!("{ic_att} {n} attachment{} in {n_msgs} message{}", if n == 1 { "" } else { "s" }, if n_msgs == 1 { "" } else { "s" }), Style::default().fg(t.aqua).add_modifier(Modifier::BOLD)),
-            Span::styled("   ⏎ open · D save all to Downloads", t.dim()),
+            Span::styled("   Tab / ]a choose · ⏎ open · D save all to Downloads", t.dim()),
         ]));
         for (ci, id, a) in &all_att {
             let li = lines.len();
@@ -505,7 +505,7 @@ fn reader(buf: &mut Buffer, app: &mut App, r: Rect) {
                 lines.push(Line::from(spans));
                 if !many {
                     let what = if p.attachments.len() == 1 { "save to Downloads" } else { "save all to Downloads" };
-                    lines.push(Line::from(Span::styled(format!("{indent}Tab choose · ⏎ open · D {what}"), t.dim())));
+                    lines.push(Line::from(Span::styled(format!("{indent}Tab / ]a choose · ⏎ open · D {what}"), t.dim())));
                 }
             }
         }
@@ -576,6 +576,14 @@ fn reader(buf: &mut Buffer, app: &mut App, r: Rect) {
         rd.follow_focus = false;
         rd.scroll = rd.card_offsets.get(rd.focus).copied().unwrap_or(0);
     }
+    // Tab from the list: the first attachment, once it is drawn
+    if rd.want_att {
+        if let Some(g) = links.iter().position(|u| u.starts_with("att:")) {
+            rd.want_att = false;
+            rd.link_sel = Some(g);
+            rd.link_follow = true;
+        }
+    }
     // bring the selected link into view
     if rd.link_follow {
         rd.link_follow = false;
@@ -586,10 +594,21 @@ fn reader(buf: &mut Buffer, app: &mut App, r: Rect) {
             }
         }
     }
+    rd.plain = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect();
+    // keep the visual-mode cursor in view
+    if let Some(s) = rd.sel.as_ref().filter(|s| !s.mouse) {
+        let h = r.height as usize;
+        if s.cur.line < rd.scroll {
+            rd.scroll = s.cur.line;
+        } else if s.cur.line >= rd.scroll + h {
+            rd.scroll = s.cur.line + 1 - h;
+        }
+    }
     let max = lines.len().saturating_sub(r.height as usize / 2);
     rd.scroll = rd.scroll.min(max);
     let scroll = rd.scroll;
     let x0 = r.x + pad;
+    rd.origin = (x0, r.y);
     rd.hits = link_hits
         .iter()
         .filter(|(li, ..)| *li >= scroll && *li < scroll + r.height as usize)
@@ -611,6 +630,27 @@ fn reader(buf: &mut Buffer, app: &mut App, r: Rect) {
         let in_focus = card_ranges.iter().any(|(s, e, f)| *f && i >= *s && i < *e) && (many || focused);
         if in_focus {
             put(buf, r.x, y, "▎", 1, Style::default().fg(if focused { t.accent } else { t.border }));
+        }
+    }
+    // the selection, and the visual-mode cursor
+    if let Some(s) = rd.sel.as_ref() {
+        let sel_bg = blend(t.accent, t.bg, 0.35);
+        for i in scroll..(scroll + r.height as usize).min(rd.plain.len()) {
+            let line = &rd.plain[i];
+            let y = r.y + (i - scroll) as u16;
+            if let Some((c0, c1)) = s.cols_on(i, line.chars().count()) {
+                let (a, b) = crate::readsel::cells_of(line, c0, c1);
+                let b = b.min(inner_w);
+                if b > a {
+                    buf.set_style(Rect { x: x0 + a as u16, y, width: (b - a) as u16, height: 1 }, Style::default().bg(sel_bg));
+                }
+            }
+            if !s.mouse && i == s.cur.line {
+                let (a, b) = crate::readsel::cells_of(line, s.cur.col, s.cur.col + 1);
+                if a < inner_w {
+                    buf.set_style(Rect { x: x0 + a as u16, y, width: (b.min(inner_w) - a).max(1) as u16, height: 1 }, Style::default().add_modifier(Modifier::REVERSED));
+                }
+            }
         }
     }
     // scroll indicator

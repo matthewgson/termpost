@@ -398,7 +398,10 @@ fn grid(buf: &mut Buffer, app: &mut App, r: Rect, days: &[NaiveDate]) {
             let tw = w.saturating_sub(2) as usize;
             let time = format!("{} – {}", util::short_time(p.e.start_ts()), util::short_time(p.e.end_ts()));
             if rect.height == 1 {
-                let xe = put(buf, x + 1, rect.y, &p.e.title, tw, ts);
+                let mut xe = put(buf, x + 1, rect.y, &p.e.title, tw, ts);
+                if p.e.meeting.is_some() && ((xe - x - 1) as usize) + 3 < tw {
+                    xe = put(buf, xe + 1, rect.y, app.icons.get("video"), 1, Style::default().fg(fg).bg(bg));
+                }
                 let used = (xe - x - 1) as usize;
                 if used + 4 < tw {
                     put(buf, xe + 1, rect.y, &util::short_time(p.e.start_ts()), tw - used - 1, Style::default().fg(blend(fg, bg, 0.7)).bg(bg));
@@ -413,8 +416,10 @@ fn grid(buf: &mut Buffer, app: &mut App, r: Rect, days: &[NaiveDate]) {
                     put(buf, x + 1, yy, &time, tw, Style::default().fg(blend(fg, bg, 0.75)).bg(bg));
                     yy += 1;
                 }
-                if yy < rect.y + rect.height && !p.e.location.is_empty() {
-                    put(buf, x + 1, yy, &p.e.location, tw, Style::default().fg(blend(fg, bg, 0.75)).bg(bg));
+                let place = p.e.place();
+                if yy < rect.y + rect.height && !place.is_empty() {
+                    let place = if p.e.meeting.is_some() { format!("{} {place}", app.icons.get("video")) } else { place };
+                    put(buf, x + 1, yy, &place, tw, Style::default().fg(blend(fg, bg, 0.75)).bg(bg));
                 }
             }
         }
@@ -653,8 +658,10 @@ fn agenda_view(buf: &mut Buffer, app: &mut App, r: Rect) {
                 ts = ts.add_modifier(Modifier::CROSSED_OUT).fg(t.comment);
             }
             let xe = put(buf, r.x + 26, y, &e.title, r.width.saturating_sub(28) as usize, ts);
-            if !e.location.is_empty() && xe + 6 < r.x + r.width {
-                put(buf, xe + 2, y, &format!("{} {}", app.icons.get("loc"), e.location), (r.x + r.width - xe - 3) as usize, st.fg(t.comment));
+            let place = e.place();
+            if !place.is_empty() && xe + 6 < r.x + r.width {
+                let (icon, c) = if e.meeting.is_some() { ("video", t.aqua) } else { ("loc", t.comment) };
+                put(buf, xe + 2, y, &format!("{} {place}", app.icons.get(icon)), (r.x + r.width - xe - 3) as usize, st.fg(c));
             }
         }
     }

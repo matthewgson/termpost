@@ -1,5 +1,6 @@
 //! Calendar data via the embedded EventKit helper (see helper/calhelper.swift).
 
+pub mod meeting;
 pub mod template;
 
 use crate::app::AppMsg;
@@ -62,6 +63,9 @@ pub struct Event {
     pub attendees: Vec<Person>,
     #[serde(default)]
     pub alarms: Vec<i64>,
+    /// Its video-meeting join link, found once on loading.
+    #[serde(skip)]
+    pub meeting: Option<meeting::Meeting>,
 }
 
 impl Event {
@@ -77,6 +81,14 @@ impl Event {
         let s = self.start_ts();
         let e = self.end_ts().max(s + 1);
         s < day_end && e > day_start
+    }
+    /// Where it is, for showing: the location, or "Zoom" when the location is
+    /// empty or just the meeting link.
+    pub fn place(&self) -> String {
+        match &self.meeting {
+            Some(m) if self.location.trim().is_empty() || self.location.contains("://") => m.service.to_string(),
+            _ => self.location.clone(),
+        }
     }
     pub fn my_status(&self) -> Option<&str> {
         self.attendees.iter().find(|a| a.me).map(|a| a.status.as_str())
@@ -197,7 +209,10 @@ fn decode(v: Value) -> Option<CalMsg> {
         return Some(CalMsg::Calendars { calendars, default: v["default"].as_str().unwrap_or("").into() });
     }
     if ok && cmd == "events" {
-        let events = serde_json::from_value(v["events"].clone()).unwrap_or_default();
+        let mut events: Vec<Event> = serde_json::from_value(v["events"].clone()).unwrap_or_default();
+        for e in &mut events {
+            e.meeting = meeting::find(e);
+        }
         return Some(CalMsg::Events { start: v["start"].as_f64()? as i64, end: v["end"].as_f64()? as i64, events });
     }
     Some(CalMsg::Done { cmd, ok, error: v["error"].as_str().unwrap_or("").to_string() })

@@ -395,6 +395,7 @@ impl Icons {
                 "theme" => "󰏘",
                 "outbox" => "󰅗",
                 "chat" => "󰍩",
+                "video" => "\u{f0567}",
                 _ => "•",
             }
         } else {
@@ -407,6 +408,7 @@ impl Icons {
                 "check" => "v",
                 "cross" => "x",
                 "question" => "?",
+                "video" => ">",
                 _ => " ",
             }
         }
@@ -459,4 +461,48 @@ mod tests {
         assert_eq!(link_display("https://www.example.edu/"), "example.edu");
         assert_eq!(link_display("https://www.google.com/url?q=https://drive.google.com/x&sa=D"), "drive.google.com/x");
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// System clipboard (pbcopy / pbpaste). TERMPOST_CLIPBOARD=<file> uses a file
+// instead (for tests).
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLIPBOARD: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+pub fn copy_to_clipboard(s: &str) -> bool {
+    use std::io::Write;
+    #[cfg(test)]
+    {
+        TEST_CLIPBOARD.with(|c| *c.borrow_mut() = s.to_string());
+        return true;
+    }
+    #[allow(unreachable_code)]
+    if let Some(f) = std::env::var_os("TERMPOST_CLIPBOARD") {
+        return std::fs::write(f, s).is_ok();
+    }
+    std::process::Command::new("pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            c.stdin.take().unwrap().write_all(s.as_bytes())?;
+            c.wait()
+        })
+        .map(|st| st.success())
+        .unwrap_or(false)
+}
+
+pub fn paste_from_clipboard() -> String {
+    #[cfg(test)]
+    {
+        return TEST_CLIPBOARD.with(|c| c.borrow().clone());
+    }
+    #[allow(unreachable_code)]
+    if let Some(f) = std::env::var_os("TERMPOST_CLIPBOARD") {
+        return std::fs::read_to_string(f).unwrap_or_default();
+    }
+    std::process::Command::new("pbpaste").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
 }

@@ -398,7 +398,7 @@ pub fn send(o: &Outgoing, native: bool) -> Result<String> {
         anyhow::bail!("the message has no text (nothing above the quote) — not sent");
     }
     if crate::demo::active() {
-        return if o.visible || o.save_only { Ok("opened".into()) } else { crate::demo::send(o) };
+        return if o.visible { Ok("opened".into()) } else { crate::demo::send(o) };
     }
     let body = r#"
 const full = P.quoted ? P.body + "\n\n" + P.quoted : P.body;

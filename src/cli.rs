@@ -25,7 +25,7 @@ use std::{
 };
 
 pub const COMMANDS: &[&str] = &[
-    "accounts", "mailboxes", "list", "search", "read", "save", "drafts", "draft", "send", "outbox", "cancel", "mark", "calendars", "events", "event",
+    "accounts", "mailboxes", "list", "search", "read", "save", "drafts", "draft", "delete-draft", "send", "outbox", "cancel", "mark", "calendars", "events", "event",
     "themes", "agent-guide", "chats", "texts", "text", "react", "chat",
 ];
 
@@ -49,9 +49,12 @@ MAIL — WRITE
         Save a termpost draft (resume it in the TUI with <Space>d), or
         --save-to-mail: into Mail's Drafts folder, in the background (prints its id),
         --open: in a Mail.app compose window.
+        --replace MAIL_ID (with --save-to-mail): then delete that older Mail draft
   termpost draft --draft MAIL_ID       copy a Mail.app draft into an editable termpost draft
   termpost send --draft MAIL_ID|PATH   send a Mail.app draft or a termpost draft file
         (a sent Mail.app draft is removed from its Drafts folder)
+  termpost delete-draft MAIL_ID|PATH   move a Mail.app draft to Trash, or remove a termpost draft
+        (only drafts: other messages are refused)
   termpost send  [compose options] [--delay SECS | --at "YYYY-MM-DD HH:MM"] [--wait]
         Queue for sending. It waits in the outbox for Mail's "Undo send delay"
         (or config send_delay) and can be cancelled until then. --wait blocks
@@ -206,6 +209,7 @@ fn dispatch(cmd: &str, rest: &[String], cfg: &Config) -> Result<Value> {
             Ok(json!({"cancelled": q.id, "subject": q.out.subject, "draft": q.draft}))
         }
         "mark" => mark(rest),
+        "delete-draft" => delete_draft(rest, cfg),
         "calendars" => {
             let c = CalSession::open()?;
             Ok(json!(c.calendars.iter().map(|k| json!({
@@ -445,6 +449,69 @@ fn save(rest: &[String]) -> Result<Value> {
     Ok(json!({"saved": saved}))
 }
 
+/// A message in a Drafts mailbox, by Mail id. Anything else is refused, so
+/// draft commands can't delete ordinary mail.
+fn mail_draft(m: &MailDb, cfg: &Config, id: &str) -> Result<(MsgRow, actions::MsgRef)> {
+    let row = m.row(id)?;
+    if m.mbox(row.mailbox).map(|b| b.role) != Some(Role::Drafts) {
+        bail!("message {id} isn't a draft (it's not in a Drafts mailbox)");
+    }
+    let r = m.ctx(cfg).msg_ref(&row, false).ok_or_else(|| anyhow!("can't reference draft {id} in Mail.app"))?;
+    Ok((row, r))
+}
+
+/// After deleting a Mail draft: wait (up to 10 s) until Mail's index no longer
+/// lists it among the drafts, so a `drafts` call right after is accurate.
+fn draft_gone(id: i64) -> bool {
+    for i in 0..50 {
+        let listed = MailDb::open()
+            .and_then(|m| Ok(db::load_messages(&m.conn, &Scope::AllDrafts, &m.boxes, "", 500)?.iter().any(|r| r.id == id)))
+            .unwrap_or(true);
+        if !listed {
+            return true;
+        }
+        if i < 49 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    false
+}
+
+/// `delete-draft ID|PATH`: a Mail.app draft goes to Mail's Trash; a termpost
+/// draft file is removed.
+fn delete_draft(rest: &[String], cfg: &Config) -> Result<Value> {
+    // (--force: even while termpost's compose pane has the file open)
+    let a = Args::parse(rest, &[])?;
+    let target = a.pos.first().ok_or_else(|| anyhow!("usage: termpost delete-draft MAIL_ID|PATH"))?;
+    if target.parse::<i64>().is_ok() {
+        let m = MailDb::open()?.with_accounts()?;
+        let (row, r) = mail_draft(&m, cfg, target)?;
+        actions::delete(&[r])?;
+        let gone = draft_gone(row.id);
+        return Ok(json!({
+            "deleted": row.id,
+            "subject": row.subject,
+            "gone_from_drafts": gone,
+            "note": if gone {
+                "Moved to Mail's Trash, as deleting it in Mail does."
+            } else {
+                "Mail took the delete, but its Drafts list still showed the draft after 10 s; check `termpost drafts` shortly."
+            },
+        }));
+    }
+    let path = compose::expand(target);
+    let dir = compose::drafts_dir().canonicalize()?;
+    let full = path.canonicalize().map_err(|_| anyhow!("no draft at {target}"))?;
+    if full.parent() != Some(dir.as_path()) {
+        bail!("{target} isn't one of termpost's drafts (they're in {})", dir.display());
+    }
+    if let Some(pid) = compose::open_by(&full).filter(|_| !a.flag("force")) {
+        bail!("{target} is open in termpost's compose pane (pid {pid}), which would save it again; close it there first (or --force)");
+    }
+    compose::discard(&full);
+    Ok(json!({"deleted": full.display().to_string()}))
+}
+
 fn mark(rest: &[String]) -> Result<Value> {
     let a = Args::parse(rest, &[])?;
     let id = a.pos.first().ok_or_else(|| anyhow!("usage: termpost mark ID --read|--unread|--flag|--unflag"))?;
@@ -489,8 +556,15 @@ fn add_addrs(list: &mut Vec<(String, String)>, also: &[(String, String)], extra:
 fn compose_cmd(rest: &[String], cfg: &Config, send: bool) -> Result<Value> {
     let a = Args::parse(
         rest,
-        &["to", "cc", "bcc", "subject", "body", "body-file", "attach", "from", "reply", "reply-all", "forward", "file", "delay", "at", "draft"],
+        &["to", "cc", "bcc", "subject", "body", "body-file", "attach", "from", "reply", "reply-all", "forward", "file", "delay", "at", "draft", "replace"],
     )?;
+    // --replace: check it's a Mail draft before anything is saved
+    if let Some(old) = a.get("replace") {
+        if send || !a.flag("save-to-mail") {
+            bail!("--replace goes with `draft --save-to-mail` (sending a Mail draft with `send --draft ID` already removes it)");
+        }
+        mail_draft(&MailDb::open()?.with_accounts()?, cfg, old)?;
+    }
     // --draft: a Mail.app draft (numeric ID) or a termpost draft file.
     let existing = match a.get("draft") {
         Some(v) if v.parse::<i64>().is_ok() => {
@@ -499,7 +573,19 @@ fn compose_cmd(rest: &[String], cfg: &Config, send: bool) -> Result<Value> {
             let t = m.ctx(cfg).import_mail_draft(&row, &actions::mail_signatures())?;
             Some((compose::write_draft(t)?, true))
         }
-        Some(path) => Some((compose::load_draft(&compose::expand(path)).with_context(|| format!("reading draft {path}"))?, false)),
+        Some(path) => {
+            let d = compose::load_draft(&compose::expand(path)).with_context(|| format!("reading draft {path}"))?;
+            // a copy of a Mail draft that has moved on since: sending it would send the old version
+            if send && !a.flag("force") && d.meta.mail_draft.is_some() {
+                let m = MailDb::open()?;
+                let subj = compose::parse_draft(&d).map(|o| o.subject).unwrap_or_default();
+                let st = compose::MailDrafts::load(&m.conn, &m.boxes).state(&d.meta, &d.path, &subj);
+                if st.stale() {
+                    bail!("this draft is out of date: {}. Check the current version (`termpost drafts`) before sending; --force sends this copy anyway", st.why());
+                }
+            }
+            Some((d, false))
+        }
         None => None,
     };
     let generated = existing.as_ref().map(|e| e.1).unwrap_or(true);
@@ -603,6 +689,19 @@ fn finish_compose(a: &Args, cfg: &Config, send: bool, draft: compose::Draft, gen
             let before: HashSet<i64> = db::load_messages(&m.conn, &Scope::AllDrafts, &m.boxes, "", 500)?.iter().map(|r| r.id).collect();
             actions::send(&o, cfg.native_send())?;
             compose::discard(&draft.path);
+            // --replace: the new one is saved, so the old one can go
+            let replaced = match a.get("replace") {
+                Some(old) => {
+                    let m = MailDb::open()?.with_accounts()?;
+                    Some(
+                        mail_draft(&m, cfg, old)
+                            .and_then(|(row, r)| actions::delete(&[r]).map(|_| row.id))
+                            .map(|id| (id, draft_gone(id)))
+                            .map_err(|e| format!("{e:#}")),
+                    )
+                }
+                None => None,
+            };
             // the new draft's id, once Mail has indexed it
             let mut id = None;
             for _ in 0..50 {
@@ -613,7 +712,7 @@ fn finish_compose(a: &Args, cfg: &Config, send: bool, draft: compose::Draft, gen
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
-            return Ok(json!({
+            let mut v = json!({
                 "saved_to_mail": true,
                 "id": id,
                 "subject": o.subject,
@@ -621,7 +720,25 @@ fn finish_compose(a: &Args, cfg: &Config, send: bool, draft: compose::Draft, gen
                 "cc": o.cc.iter().map(|x| x.1.clone()).collect::<Vec<_>>(),
                 "bcc": o.bcc.iter().map(|x| x.1.clone()).collect::<Vec<_>>(),
                 "note": if id.is_some() { "In Mail's Drafts folder. `termpost send --draft <id>` sends it." } else { "Saved in Mail; it hasn't shown up in the Drafts index yet, see `termpost drafts`." },
-            }));
+            });
+            match replaced {
+                Some(Ok((old, gone))) => {
+                    v["replaced"] = json!(old);
+                    // termpost copies of the old draft (opened in the TUI) are out of date now
+                    if let Some(new) = id {
+                        let n = compose::mark_replaced(old, new);
+                        if n > 0 {
+                            v["stale_copies"] = json!(n);
+                        }
+                    }
+                    if !gone {
+                        v["replace_note"] = json!("Mail took the delete but its Drafts list still showed the old draft after 10 s; check `termpost drafts` shortly");
+                    }
+                }
+                Some(Err(e)) => v["replace_error"] = json!(format!("the new draft is saved, but the old one wasn't deleted: {e}")),
+                None => {}
+            }
+            return Ok(v);
         }
         let o = compose::parse_draft(&draft).ok();
         return Ok(json!({
@@ -682,11 +799,31 @@ fn finish_compose(a: &Args, cfg: &Config, send: bool, draft: compose::Draft, gen
 }
 
 fn drafts() -> Result<Value> {
+    let m = MailDb::open()?;
+    let mail = compose::MailDrafts::load(&m.conn, &m.boxes);
     let mut out: Vec<Value> = compose::list_drafts()
         .into_iter()
-        .map(|(p, subj, to, cc)| json!({"source": "termpost", "draft": p, "subject": subj, "to": to, "cc": cc}))
+        .map(|(p, subj, to, cc)| {
+            let meta = compose::load_meta(&p);
+            let st = meta.as_ref().map(|x| mail.state(x, &p, &subj)).unwrap_or(compose::CopyState::Local);
+            let mut v = json!({"source": "termpost", "draft": p, "subject": subj, "to": to, "cc": cc, "status": st.label()});
+            if let Some(md) = meta.as_ref().and_then(|x| x.mail_draft.as_ref()) {
+                v["mail_draft"] = json!(md.id);
+            }
+            match &st {
+                compose::CopyState::Replaced(n) => v["replaced_by"] = json!(n),
+                compose::CopyState::Sent(n) => v["sent_id"] = json!(n),
+                _ => {}
+            }
+            if st.stale() {
+                v["note"] = json!(format!("Out of date: {}. Don't send it; `termpost delete-draft PATH` removes it.", st.why()));
+            }
+            if let Some(pid) = compose::open_by(&p) {
+                v["open_in_termpost"] = json!(pid);
+            }
+            v
+        })
         .collect();
-    let m = MailDb::open()?;
     for r in db::load_messages(&m.conn, &Scope::AllDrafts, &m.boxes, "", 100)? {
         let mb = m.mbox(r.mailbox);
         // the draft's own headers: Mail's index files a draft's Cc under To
@@ -809,6 +946,9 @@ impl CalSession {
             "recurring": e.recurring,
             "occurrence": e.occurrence,
         });
+        if let Some(m) = &e.meeting {
+            v["meeting"] = json!({"service": m.service, "url": m.url});
+        }
         if let Some(o) = &e.organizer {
             v["organizer"] = json!(o);
         }

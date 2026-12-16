@@ -550,7 +550,9 @@ pub fn send(o: &Outgoing) -> Result<String> {
             |x| Ok((x.get(0)?, x.get(1)?)),
         )?;
         let bit = if matches!(o.kind, OutKind::Forward) { 1 << 8 } else { 1 << 2 };
-        c.execute("UPDATE messages SET flags = flags | ? WHERE ROWID = ?", params![bit, r.id])?;
+        if !o.save_only {
+            c.execute("UPDATE messages SET flags = flags | ? WHERE ROWID = ?", params![bit, r.id])?;
+        }
         if !matches!(o.kind, OutKind::Forward) {
             conv = cv;
             in_reply_to = Some(mid);
@@ -563,7 +565,8 @@ pub fn send(o: &Outgoing) -> Result<String> {
     let msgid = format!("<demo-sent-{now}@example.edu>");
     let m = Msg {
         acct,
-        mbox: "Sent",
+        // --save-to-mail: into Drafts, as Mail does
+        mbox: if o.save_only { "Drafts" } else { "Sent" },
         from,
         to: o.to.clone(),
         cc: o.cc.clone(),
@@ -580,7 +583,7 @@ pub fn send(o: &Outgoing) -> Result<String> {
         html: None,
     };
     insert(&c, &d, &m)?;
-    if let Some(dr) = &o.delete_after {
+    if let Some(dr) = o.delete_after.as_ref().filter(|_| !o.save_only) {
         c.execute("UPDATE messages SET deleted = 1 WHERE ROWID = ?", [dr.id])?;
     }
     refresh_counts(&c)?;
@@ -635,8 +638,16 @@ fn events() -> Vec<Value> {
     ev("rg".into(), "cal-work", "Reading group: synthetic control", day(Weekday::Fri), (10, 0), (11, 30), "Library 2nd floor", false);
     let start = ts(day(Weekday::Thu), 11, 0);
     v.push(json!({"id": "checkin", "cal": "cal-work", "title": "Methods check-in with Priya", "start": start, "end": ts(day(Weekday::Thu), 11, 45),
-        "all_day": false, "location": "Zoom", "notes": "Identification argument; parallel-trends figure.", "url": "https://zoom.example.com/j/5550101",
+        "all_day": false, "location": "Zoom", "notes": "Identification argument; parallel-trends figure.", "url": "https://zoom.us/j/5550101?pwd=demo",
         "recurring": false, "occurrence": start, "alarms": [10],
+        "organizer": {"name": PRIYA.0, "email": PRIYA.1}, "attendees": [person(PRIYA, "accepted"), me.clone()]}));
+    // a Teams call happening now, its link inside Outlook's Safe Links (as invites arrive)
+    let now = Local::now();
+    let start = ts(today, now.hour(), 0);
+    v.push(json!({"id": "teams", "cal": "cal-work", "title": "Committee sync", "start": start, "end": start + 3600.0,
+        "all_day": false, "location": "Microsoft Teams Meeting",
+        "notes": "________________\nMicrosoft Teams Need help? <https://aka.ms/JoinTeamsMeeting?omkt=en-US>\nJoin the meeting now <https://nam12.safelinks.protection.outlook.com/?url=https%3A%2F%2Fteams.microsoft.com%2Fl%2Fmeetup-join%2F19%253ameeting_demo%2540thread.v2%2F0%3Fcontext%3D%257b%2522Tid%2522%253a%2522demo%2522%257d&data=05%7C02>\nMeeting ID: 245 555 010 2\n________________",
+        "url": "", "recurring": false, "occurrence": start, "alarms": [10],
         "organizer": {"name": PRIYA.0, "email": PRIYA.1}, "attendees": [person(PRIYA, "accepted"), me.clone()]}));
     let all_day = |id: &str, cal: &str, title: &str, d: NaiveDate, days: i64| {
         let s = ts(d, 0, 0);

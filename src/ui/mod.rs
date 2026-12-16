@@ -214,7 +214,20 @@ fn statusline(buf: &mut Buffer, app: &App, r: Rect) {
         .as_ref()
         .filter(|c| app.focus == Focus::Chat && c.focus == crate::chat::pane::ChatFocus::Input)
         .map(|c| c.input.mode);
+    let reader_visual = app
+        .mail
+        .as_ref()
+        .filter(|_| app.focus == Focus::Reader)
+        .and_then(|m| m.reader.as_ref())
+        .and_then(|r| r.sel.as_ref())
+        .filter(|s| !s.mouse)
+        .map(|s| (s.active, s.linewise));
     let (mode_name, mode_col) = match (app.mode, &app.popup, composer) {
+        (Mode::Normal, Popup::None, None) if reader_visual.is_some() => match reader_visual.unwrap() {
+            (false, _) => ("CURSOR", t.mode_normal),
+            (true, true) => (VMode::VisualLine.label(), t.mode_visual),
+            (true, false) => (VMode::Visual.label(), t.mode_visual),
+        },
         (Mode::Normal, Popup::None, None) if chat_input.is_some() => match chat_input.unwrap() {
             VMode::Insert => ("INSERT", t.mode_insert),
             VMode::Replace => ("REPLACE", t.red),
@@ -398,7 +411,9 @@ fn cmdline(buf: &mut Buffer, app: &App, r: Rect) {
         }
         return;
     }
-    if let Some((msg, lvl, _)) = &app.status {
+    // halfway through a key sequence, what can follow matters more than a message
+    let status = app.status.as_ref().filter(|_| !(app.cfg.key_hints && !app.pending.is_empty()));
+    if let Some((msg, lvl, _)) = status {
         let col = match lvl {
             Level::Info => t.fg_dim,
             Level::Ok => t.green,
@@ -406,6 +421,42 @@ fn cmdline(buf: &mut Buffer, app: &App, r: Rect) {
             Level::Error => t.red,
         };
         put(buf, r.x, r.y, msg, r.width.saturating_sub(12) as usize, Style::default().fg(col));
+    } else if app.cfg.key_hints && matches!(app.popup, Popup::None) {
+        let (hints, tail) = key_hints(app);
+        let max = r.width.saturating_sub(12) as usize;
+        let item_w = |k: &str, d: &str| 2 + width(k) + 1 + width(d);
+        let tail_w: usize = tail.iter().map(|(k, d)| item_w(k, d)).sum::<usize>() + if tail.is_empty() { 0 } else { 3 };
+        let (mut spans, mut w) = (Vec::new(), 0usize);
+        let key_style = Style::default().fg(t.accent);
+        let desc_style = Style::default().fg(t.comment);
+        let mut cut = false;
+        for (k, d) in hints.iter() {
+            if cut || w + item_w(k, d) + tail_w > max {
+                cut = true;
+                continue;
+            }
+            spans.push(Span::styled("  ", desc_style));
+            spans.push(Span::styled(k.to_string(), key_style));
+            spans.push(Span::styled(format!(" {d}"), desc_style));
+            w += item_w(k, d);
+        }
+        if !tail.is_empty() && w + tail_w <= max {
+            // the always-there ones, set apart
+            spans.push(Span::styled("  │", Style::default().fg(t.border)));
+            w += 3;
+            for (k, d) in tail.iter() {
+                spans.push(Span::styled("  ", desc_style));
+                spans.push(Span::styled(k.to_string(), key_style));
+                spans.push(Span::styled(format!(" {d}"), desc_style));
+                w += item_w(k, d);
+            }
+        }
+        let _ = w;
+        // drop the leading gap
+        if let Some(sp) = spans.first_mut().filter(|sp| sp.content == "  ") {
+            *sp = Span::raw("");
+        }
+        buf.set_line(r.x, r.y, &Line::from(spans), max as u16);
     }
     // showcmd
     let mut sc = String::new();
@@ -537,7 +588,7 @@ fn popups(f: &mut Frame, app: &mut App, area: Rect) {
     // which-key
     if !app.pending.is_empty()
         && matches!(app.popup, Popup::None)
-        && (app.pending == "<Space>" || app.pending_at.elapsed().as_millis() > 400)
+        && (app.pending.starts_with("<Space>") || app.pending_at.elapsed().as_millis() > 400)
     {
         which_key(f, app, area);
     }
@@ -622,53 +673,130 @@ enum Hue {
 /// A description starting with "+" is a group (another menu).
 struct WK(&'static str, &'static str, Hue, &'static str);
 
-fn which_key_entries(pending: &str, cal: bool) -> Vec<WK> {
+/// Where the keys go, for which-key: each menu lists what applies there.
+#[derive(Clone, Copy, PartialEq)]
+enum Wk {
+    List,
+    Reader,
+    Sidebar,
+    Cal,
+    Chat,
+    Compose,
+}
+
+fn which_key_ctx(app: &App) -> (Wk, bool) {
+    let ctx = match app.focus {
+        Focus::Cal => Wk::Cal,
+        Focus::Chat => Wk::Chat,
+        Focus::Compose => Wk::Compose,
+        Focus::Reader => Wk::Reader,
+        Focus::Sidebar => Wk::Sidebar,
+        _ => Wk::List,
+    };
+    let draft = matches!(ctx, Wk::List | Wk::Reader) && app.draft_under_cursor().is_some();
+    (ctx, draft)
+}
+
+fn which_key_entries(pending: &str, ctx: Wk, draft: bool) -> Vec<WK> {
     use Hue::*;
+    let mail = matches!(ctx, Wk::List | Wk::Reader | Wk::Sidebar);
     match pending {
-        "<Space>" => vec![
-            WK("w", "\u{f09eb}", Blue, "Write mail"),
-            WK("n", "\u{f00f3}", Green, "New event"),
-            WK("/", "\u{f0961}", Yellow, "Search all mail"),
-            WK("<Space>", "\u{f0770}", Yellow, "Go to mailbox"),
-            WK("d", "\u{f0dc8}", Orange, "Drafts (termpost + Mail)"),
-            WK("m", "\u{f01f0}", Blue, "Mail only"),
-            WK("c", "\u{f0e17}", Green, "Calendar only"),
-            WK("i", "\u{f0369}", Aqua, "Messages"),
-            WK("s", "\u{f0bcc}", Aqua, "Split: mail | calendar"),
-            WK("e", "\u{f06fd}", Aqua, "Toggle sidebar"),
-            WK("C", "\u{f00f1}", Green, "Show / hide calendars"),
-            WK("t", "\u{f03d8}", Purple, "Theme"),
-            WK("r", "\u{f04e6}", Aqua, "Check for new mail"),
-            WK("?", "\u{f02d7}", Grey, "All keys (help)"),
-            WK("q", "\u{f0206}", Red, "Quit"),
-        ],
-        "g" if cal => vec![
+        "<Space>" => {
+            let mut v = Vec::new();
+            // first, what you're on
+            if draft {
+                v.push(WK("S", "\u{f048a}", Green, "Send this draft"));
+            }
+            match ctx {
+                Wk::Cal => {
+                    v.push(WK("j", "\u{f0567}", Aqua, "Join the meeting on now"));
+                    v.push(WK("n", "\u{f00f3}", Green, "New event"));
+                    v.push(WK("C", "\u{f00f1}", Green, "Show / hide calendars"));
+                    v.push(WK("e", "\u{f06fd}", Aqua, "Toggle sidebar"));
+                    v.push(WK("r", "\u{f04e6}", Aqua, "Refresh"));
+                    v.push(WK("w", "\u{f09eb}", Blue, "Write mail"));
+                }
+                Wk::Chat => {
+                    v.push(WK("r", "\u{f04e6}", Aqua, "Reload Messages"));
+                    v.push(WK("w", "\u{f09eb}", Blue, "Write mail"));
+                    v.push(WK("n", "\u{f00f3}", Green, "New event"));
+                    v.push(WK("j", "\u{f0567}", Aqua, "Join the meeting on now"));
+                }
+                _ => {
+                    v.push(WK("w", "\u{f09eb}", Blue, "Write mail"));
+                    v.push(WK("/", "\u{f0961}", Yellow, "Search all mail"));
+                    v.push(WK("<Space>", "\u{f0770}", Yellow, "Go to mailbox"));
+                    v.push(WK("d", "\u{f0dc8}", Orange, "Drafts (termpost + Mail)"));
+                    if ctx != Wk::Compose {
+                        v.push(WK("e", "\u{f06fd}", Aqua, "Toggle sidebar"));
+                    }
+                    v.push(WK("r", "\u{f04e6}", Aqua, "Check for new mail"));
+                    v.push(WK("n", "\u{f00f3}", Green, "New event"));
+                    v.push(WK("j", "\u{f0567}", Aqua, "Join the meeting on now"));
+                }
+            }
+            // then the other tabs
+            if mail || ctx == Wk::Compose {
+                v.push(WK("c", "\u{f0e17}", Green, "Calendar"));
+            } else {
+                v.push(WK("m", "\u{f01f0}", Blue, "Mail"));
+            }
+            if ctx == Wk::Cal {
+                v.push(WK("i", "\u{f0369}", Aqua, "Messages"));
+            } else if ctx == Wk::Chat {
+                v.push(WK("c", "\u{f0e17}", Green, "Calendar"));
+            } else {
+                v.push(WK("i", "\u{f0369}", Aqua, "Messages"));
+            }
+            v.push(WK("s", "\u{f0bcc}", Aqua, "Split: mail | calendar"));
+            v.push(WK("t", "\u{f03d8}", Purple, "Theme"));
+            v.push(WK("?", "\u{f02d7}", Grey, "All keys (help)"));
+            v.push(WK("q", "\u{f0206}", Red, "+Quit"));
+            v
+        }
+        "<Space>q" => vec![WK("q", "\u{f0206}", Red, "Quit termpost")],
+        "g" if ctx == Wk::Cal => vec![
+            WK("x", "\u{f0339}", Aqua, "Open the event's link"),
             WK("g", "\u{f0623}", Grey, "First hour"),
             WK("t", "\u{f0142}", Grey, "Next tab"),
             WK("T", "\u{f0141}", Grey, "Previous tab"),
         ],
-        "g" => vec![
-            WK("i", "\u{f0d88}", Blue, "All inboxes"),
-            WK("u", "\u{f01ee}", Blue, "Unread"),
-            WK("f", "\u{f023b}", Red, "Flagged"),
-            WK("s", "\u{f048a}", Blue, "Sent"),
-            WK("d", "\u{f03eb}", Orange, "Drafts (Mail)"),
-            WK("D", "\u{f12e1}", Orange, "Postponed drafts"),
-            WK("A", "\u{f03e2}", Aqua, "Only with attachments"),
-            WK("m", "\u{f0770}", Yellow, "Go to mailbox"),
-            WK("r", "\u{f04e6}", Aqua, "Check for new mail"),
-            WK("a", "\u{f00f3}", Green, "Event from this mail"),
-            WK("x", "\u{f059f}", Purple, "Open link / HTML in browser"),
-            WK("l", "\u{f0339}", Purple, "List links"),
+        "g" if ctx == Wk::Chat => vec![
+            WK("x", "\u{f059f}", Purple, "Open link in browser"),
             WK("g", "\u{f0623}", Grey, "Top"),
             WK("t", "\u{f0142}", Grey, "Next tab"),
             WK("T", "\u{f0141}", Grey, "Previous tab"),
         ],
-        "z" => vec![
-            WK("t", "\u{f028c}", Blue, "Conversations on / off"),
-            WK("a", "\u{f027e}", Grey, "Quoted text on / off"),
-            WK("z", "\u{f01a3}", Grey, "Center"),
-        ],
+        "g" => {
+            let mut v = Vec::new();
+            if matches!(ctx, Wk::List | Wk::Reader) {
+                // about the open message first
+                v.push(WK("x", "\u{f059f}", Purple, if ctx == Wk::Reader { "Open link / HTML in browser" } else { "Open HTML in browser" }));
+                v.push(WK("l", "\u{f0339}", Purple, "List links"));
+                v.push(WK("a", "\u{f00f3}", Green, "Event from this mail"));
+            }
+            v.extend([
+                WK("i", "\u{f0d88}", Blue, "All inboxes"),
+                WK("u", "\u{f01ee}", Blue, "Unread"),
+                WK("f", "\u{f023b}", Red, "Flagged"),
+                WK("s", "\u{f048a}", Blue, "Sent"),
+                WK("d", "\u{f03eb}", Orange, "Drafts (Mail)"),
+                WK("D", "\u{f12e1}", Orange, "Postponed drafts"),
+                WK("A", "\u{f03e2}", Aqua, "Only with attachments"),
+                WK("m", "\u{f0770}", Yellow, "Go to mailbox"),
+                WK("r", "\u{f04e6}", Aqua, "Check for new mail"),
+                WK("g", "\u{f0623}", Grey, "Top"),
+                WK("t", "\u{f0142}", Grey, "Next tab"),
+                WK("T", "\u{f0141}", Grey, "Previous tab"),
+            ]);
+            v
+        }
+        "z" => match ctx {
+            Wk::Cal => vec![WK("z", "\u{f01a3}", Grey, "Center")],
+            Wk::Reader => vec![WK("a", "\u{f027e}", Grey, "Quoted text on / off"), WK("t", "\u{f028c}", Blue, "Conversations on / off")],
+            Wk::List | Wk::Sidebar => vec![WK("t", "\u{f028c}", Blue, "Conversations on / off"), WK("z", "\u{f01a3}", Grey, "Center")],
+            _ => vec![],
+        },
         "<C-w>" => vec![
             WK("h", "\u{f0141}", Grey, "Focus left"),
             WK("l", "\u{f0142}", Grey, "Focus right"),
@@ -676,12 +804,152 @@ fn which_key_entries(pending: &str, cal: bool) -> Vec<WK> {
             WK("v", "\u{f0bcc}", Aqua, "Split"),
             WK("o", "\u{f0293}", Aqua, "Only this pane"),
         ],
-        "d" => vec![WK("d", "\u{f01b4}", Red, if cal { "Delete event" } else { "Delete message" })],
-        "]" => vec![WK("]", "\u{f04ad}", Grey, "Next message"), WK("e", "\u{f04ad}", Green, "Next event")],
-        "[" => vec![WK("[", "\u{f04ae}", Grey, "Previous message"), WK("e", "\u{f04ae}", Green, "Previous event")],
+        "d" => vec![WK(
+            "d",
+            "\u{f01b4}",
+            Red,
+            match ctx {
+                Wk::Cal => "Delete event",
+                Wk::Chat => "Delete conversation (u undoes)",
+                _ if draft => "Delete draft",
+                _ => "Delete message",
+            },
+        )],
+        "]" => match ctx {
+            Wk::Reader => vec![WK("]", "\u{f04ad}", Grey, "Next message"), WK("a", "\u{f0066}", Aqua, "Next attachment")],
+            Wk::List => vec![WK("a", "\u{f0066}", Aqua, "First attachment (in the reader)")],
+            Wk::Cal => vec![WK("e", "\u{f04ad}", Green, "Next event")],
+            _ => vec![],
+        },
+        "[" => match ctx {
+            Wk::Reader => vec![WK("[", "\u{f04ae}", Grey, "Previous message"), WK("a", "\u{f0066}", Aqua, "Previous attachment")],
+            Wk::List => vec![WK("a", "\u{f0066}", Aqua, "Last attachment (in the reader)")],
+            Wk::Cal => vec![WK("e", "\u{f04ae}", Green, "Previous event")],
+            _ => vec![],
+        },
         "Z" => vec![WK("Z", "\u{f0206}", Red, "Quit"), WK("Q", "\u{f0206}", Red, "Quit")],
         _ => vec![],
     }
+}
+
+/// The bottom line's key hints: what you can type where you are. After a
+/// prefix key (g, z, <Space>…), the keys that can follow it.
+/// The second list (<Space>, g, ?) always fits; the first is cut to the width.
+fn key_hints(app: &App) -> (Vec<(&'static str, &'static str)>, Vec<(&'static str, &'static str)>) {
+    let (v, last) = key_hints_where(app);
+    (v, if last { vec![("<Space>", "menu"), ("g", "go to"), ("?", "all keys")] } else { vec![] })
+}
+
+/// (hints, whether the global ones follow)
+/// Whether the message selected in the list has attachments.
+fn list_att(app: &App) -> bool {
+    app.mail.as_ref().and_then(|m| m.rows.get(m.sel)).is_some_and(|r| r.att > 0)
+}
+
+fn join_label(service: &str) -> &'static str {
+    match service {
+        "Zoom" => "join Zoom",
+        "Teams" => "join Teams",
+        "Google Meet" => "join Meet",
+        "Webex" => "join Webex",
+        _ => "join meeting",
+    }
+}
+
+fn key_hints_where(app: &App) -> (Vec<(&'static str, &'static str)>, bool) {
+    let (ctx, draft) = which_key_ctx(app);
+    if !app.pending.is_empty() {
+        return (which_key_entries(&app.pending, ctx, draft).into_iter().map(|WK(k, _, _, d)| (k, d)).collect(), false);
+    }
+    let mut v: Vec<(&str, &str)> = Vec::new();
+    match ctx {
+        Wk::Compose => return (vec![], false), // the pane shows its own
+        Wk::Reader => {
+            let rd = app.mail.as_ref().and_then(|m| m.reader.as_ref());
+            match rd.and_then(|r| r.sel.as_ref()).filter(|s| !s.mouse) {
+                Some(s) if !s.active => {
+                    return (vec![("h j k l w b e { }", "move"), ("v", "select from here"), ("V", "select lines"), ("Esc", "done")], false);
+                }
+                Some(_) => return (vec![("y", "copy"), ("o", "other end"), ("ip", "paragraph"), ("v V", "chars / lines"), ("Esc", "back to cursor")], false),
+                None => {}
+            }
+            if app.attachment_chosen() {
+                v.extend([("⏎", "open attachment"), ("D", "save to Downloads"), ("]a", "next attachment"), ("Tab", "next link"), ("Esc", "clear")]);
+            } else if rd.and_then(|r| r.link_sel).is_some() {
+                v.extend([("⏎", "open link"), ("Y", "copy link"), ("Esc", "clear")]);
+            } else if rd.is_some_and(|r| r.links.iter().any(|(u, _)| u.starts_with("att:"))) {
+                v.extend([("]a", "choose attachment"), ("A", "all attachments")]);
+            }
+            if draft {
+                v.extend([("S", "send draft"), ("e", "edit draft")]);
+            }
+            v.extend([("j/k", "scroll"), ("J/K", "message"), ("Tab", "links"), ("v", "select text"), ("r", "reply"), ("a", "reply all"), ("f", "forward"), ("za", "quotes"), ("h", "back")]);
+        }
+        Wk::List if list_att(app) => {
+            if draft {
+                v.extend([("S", "send draft"), ("⏎", "edit draft")]);
+            } else {
+                v.push(("⏎", "read"));
+            }
+            v.extend([("Tab", "choose attachment"), ("A", "all attachments"), ("r", "reply"), ("a", "reply all"), ("f", "forward"), ("dd", "delete"), ("/", "search")]);
+        }
+        Wk::List if draft => v.extend([("S", "send draft"), ("⏎", "edit draft"), ("dd", "delete"), ("j/k", "move")]),
+        Wk::List => v.extend([
+            ("⏎", "read"),
+            ("r", "reply"),
+            ("a", "reply all"),
+            ("f", "forward"),
+            ("w", "write"),
+            ("e", "archive"),
+            ("dd", "delete"),
+            ("s", "flag"),
+            ("U", "unread"),
+            ("m", "move"),
+            ("/", "search"),
+        ]),
+        Wk::Sidebar => v.extend([("j/k", "move"), ("⏎", "open mailbox"), ("w", "write"), ("/", "search")]),
+        Wk::Cal => {
+            // what the event under the cursor offers comes first
+            match app.cal_current_event().map(|e| e.meeting.map(|m| m.service)) {
+                Some(Some(s)) => v.extend([("⏎", join_label(s)), ("K", "details")]),
+                Some(None) => v.push(("⏎", "details")),
+                None => {}
+            }
+            v.extend([
+                ("h/l j/k", "move"),
+                ("H/L", "prev / next"),
+                ("1-5", "day…agenda"),
+                ("t", "today"),
+                ("o", "new event"),
+                ("e", "edit"),
+                ("dd", "delete"),
+                ("Tab", "next event"),
+            ]);
+        }
+        Wk::Chat => {
+            use crate::chat::pane::ChatFocus;
+            let Some(c) = app.chat.as_ref() else { return (vec![], true) };
+            match c.focus {
+                ChatFocus::Input => return (vec![], false), // the input shows its own
+                ChatFocus::List => {
+                    if !c.deleting.is_empty() {
+                        v.push(("u", "undo delete"));
+                    }
+                    v.extend([("⏎", "open"), ("i", "write"), ("w", "new message"), ("U", "read / unread"), ("dd", "delete"), ("/", "search")]);
+                }
+                ChatFocus::Thread => v.extend([
+                    ("j/k", "choose message"),
+                    ("t", "react"),
+                    ("e", "edit"),
+                    ("u", "unsend"),
+                    ("⏎", "open attachment"),
+                    ("i", "write"),
+                    ("h", "back"),
+                ]),
+            }
+        }
+    }
+    (v, true)
 }
 
 /// The which-key popup, after LazyVim's ("helix" preset): a rounded float in
@@ -689,7 +957,8 @@ fn which_key_entries(pending: &str, cal: bool) -> Vec<WK> {
 /// typed so far in the title. Tall lists flow into more columns.
 fn which_key(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
-    let entries = which_key_entries(&app.pending, app.focus == Focus::Cal);
+    let (ctx, draft) = which_key_ctx(app);
+    let entries = which_key_entries(&app.pending, ctx, draft);
     if entries.is_empty() {
         return;
     }
@@ -792,7 +1061,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("<Space>e", "toggle sidebar"),
             ("c  <Space>c", "calendar only     <Space>m  mail only     <Space>i  Messages"),
             ("w  <Space>w / <Space>n", "write mail (compose) / new event"),
-            ("? ", "this help        q  quit (list / calendar)"),
+            ("? ", "this help        <Space>qq  :q  ZZ  quit"),
         ],
     ),
     (
@@ -822,9 +1091,15 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("j k  <C-d> <C-u>", "scroll"),
             ("J K  ]] [[", "next / previous message in conversation"),
             ("<Tab> <S-Tab>", "next / previous link or attachment (or click it)"),
+            ("]a [a", "next / previous attachment  (Tab in the list: the first one)"),
+            ("  <CR>  D", "  open the chosen attachment · save it to Downloads"),
             ("<CR>  o  gx", "open the chosen one     Y copy link    <Esc> clear"),
             ("D", "save the chosen attachment, or all, to Downloads"),
             ("gl", "list every link in the conversation"),
+            ("v", "cursor: move to the start (h j k l w b e 0 $ { }) or click"),
+            ("  v  V", "  then select text (or lines), o other end, ip paragraph"),
+            ("  y  <Esc>", "  copy to the clipboard · back to the cursor (again: done)"),
+            ("mouse drag", "select text; copied to the clipboard on release"),
             ("za  <CR>", "show / hide quoted text"),
             ("n p", "next / previous conversation"),
             ("h  q  <Esc>", "back to list"),
@@ -839,13 +1114,17 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("H L", "previous / next period"),
             ("t", "today"),
             ("<Tab> <S-Tab>", "cycle events on the selected day"),
-            ("<CR>  K", "event details"),
+            ("<CR>", "join its Zoom / Teams / Meet / Webex meeting (else: details)"),
+            ("K  i", "event details  (⏎ there joins too)"),
+            ("gx", "open the event's meeting or link"),
+            ("<Space>j", "join the meeting on now (from 15 min before) — from any tab"),
             ("o / O", "new event / new all-day event (in the compose pane)"),
             ("e", "edit event        dd x  delete event"),
             ("<Space>C", "show / hide calendars"),
             ("<Space>t", "theme picker (live preview)  · :theme <name>"),
             ("u", "undo: a send (while “sending in Ns” shows), else the last mail action  · :outbox"),
             ("<CR> / e", "on a message in Drafts: continue writing it"),
+            ("S  <Space>S", "on a message in Drafts: send it as it is (asks first)"),
             ("<Space>d", "drafts — termpost's and Mail.app's"),
         ],
     ),
@@ -966,6 +1245,13 @@ fn confirm(f: &mut Frame, app: &App, t: &Theme, area: Rect, c: &Confirm) {
             for l in body.lines().filter(|l| !l.trim().is_empty()).take(4) {
                 lines.push(Line::from(Span::styled(format!("  {}", trunc(l, 70)), Style::default().fg(t.fg_dim))));
             }
+            if let Some(why) = &d.stale {
+                lines.push(Line::from(""));
+                for (i, chunk) in util::wrap(&format!("{why}."), 66).into_iter().enumerate() {
+                    lines.push(Line::from(Span::styled(format!("  {}{chunk}", if i == 0 { "⚠ " } else { "  " }), Style::default().fg(t.red).add_modifier(Modifier::BOLD))));
+                }
+                lines.push(Line::from(Span::styled(if d.stale_ok { "    y again sends it anyway" } else { "    y twice sends it anyway · D discards it" }, Style::default().fg(t.red))));
+            }
             if let Err(e) = parsed {
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(format!("  ⚠ {e}"), Style::default().fg(t.red))));
@@ -1033,15 +1319,24 @@ pub fn event_detail_lines(app: &App, e: &Event, w: usize) -> Vec<Line<'static>> 
             Span::styled(format!("{} · {}", c.title, c.source), Style::default().fg(t.fg_dim)),
         ]));
     }
-    if !e.location.is_empty() {
-        for (i, chunk) in util::wrap(&e.location, w.saturating_sub(3)).into_iter().enumerate() {
+    if let Some(m) = &e.meeting {
+        l.push(Line::from(vec![
+            Span::styled(format!("{} ", ic("video")), Style::default().fg(t.aqua)),
+            Span::styled(format!("{} meeting", m.service), Style::default().fg(t.aqua).add_modifier(Modifier::BOLD)),
+            Span::styled("  ⏎ join", Style::default().fg(t.comment)),
+        ]));
+        l.push(Line::from(vec![Span::raw("  "), Span::styled(trunc(&util::link_display(&m.url), w.saturating_sub(3)), Style::default().fg(t.aqua).add_modifier(Modifier::UNDERLINED))]));
+    }
+    let place = e.place();
+    if !place.is_empty() && !(e.meeting.as_ref().is_some_and(|m| m.service == place)) {
+        for (i, chunk) in util::wrap(&place, w.saturating_sub(3)).into_iter().enumerate() {
             l.push(Line::from(vec![
                 Span::styled(if i == 0 { format!("{} ", ic("loc")) } else { "  ".into() }, Style::default().fg(t.comment)),
                 Span::styled(chunk, Style::default().fg(t.fg)),
             ]));
         }
     }
-    if !e.url.is_empty() {
+    if !e.url.is_empty() && e.meeting.as_ref().is_none_or(|m| util::link_target(&e.url) != m.url) {
         l.push(Line::from(vec![
             Span::styled(format!("{} ", ic("link")), Style::default().fg(t.comment)),
             Span::styled(trunc(&e.url, w.saturating_sub(3)), Style::default().fg(t.aqua).add_modifier(Modifier::UNDERLINED)),
@@ -1091,7 +1386,16 @@ fn event_detail(f: &mut Frame, app: &App, t: &Theme, area: Rect, e: &Event) {
     let mut lines = event_detail_lines(app, e, w as usize - 4);
     lines.push(Line::from(""));
     let k = |k: &str, d: &str| vec![Span::styled(format!(" {k} "), Style::default().fg(t.bg_float).bg(t.orange).add_modifier(Modifier::BOLD)), Span::styled(format!(" {d}  "), Style::default().fg(t.fg))];
-    lines.push(Line::from([k("e", "edit"), k("x", "delete"), k("gx", "open link"), k("q", "close")].concat()));
+    let mut keys = Vec::new();
+    if let Some(m) = &e.meeting {
+        keys.push(k("⏎", &format!("join {}", m.service)));
+    }
+    keys.extend([k("e", "edit"), k("x", "delete")]);
+    if e.meeting.is_none() {
+        keys.push(k("gx", "open link"));
+    }
+    keys.push(k("q", "close"));
+    lines.push(Line::from(keys.concat()));
     let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
     let r = centered(area, w, h);
     f.render_widget(Clear, r);

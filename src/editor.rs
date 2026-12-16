@@ -200,6 +200,9 @@ fn cls(c: char, big: bool) -> u8 {
     }
 }
 
+/// `y` copies to the system clipboard too (config `yank_to_clipboard`).
+pub static YANK_TO_CLIPBOARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 pub struct Editor {
     pub lines: Vec<Vec<char>>,
     pub cur: Pos,
@@ -221,6 +224,10 @@ pub struct Editor {
     undo: Vec<Snap>,
     redo: Vec<Snap>,
     regs: HashMap<char, Reg>,
+    /// The system clipboard as of the last register write (what a yank put
+    /// there, or what was there at a delete): `p` takes the clipboard when
+    /// something else was copied since.
+    last_clip: Option<String>,
     find: Option<(char, char)>,
     search: Option<(String, bool)>,
     dot: Vec<String>,
@@ -258,6 +265,7 @@ impl Editor {
             undo: Vec::new(),
             redo: Vec::new(),
             regs: HashMap::new(),
+            last_clip: None,
             find: None,
             search: None,
             dot: Vec::new(),
@@ -592,7 +600,22 @@ impl Editor {
     }
 
     fn set_reg(&mut self, reg: Option<char>, text: String, linewise: bool) {
+        self.set_reg_op(reg, text, linewise, false)
+    }
+
+    /// `yank`: a plain `y` also goes to the system clipboard (like vim's
+    /// clipboard=unnamedplus, but deletes stay in termpost's registers).
+    fn set_reg_op(&mut self, reg: Option<char>, text: String, linewise: bool, yank: bool) {
         let r = Reg { text, linewise };
+        if reg.is_none() && YANK_TO_CLIPBOARD.load(std::sync::atomic::Ordering::Relaxed) {
+            if yank {
+                let t = if linewise { format!("{}\n", r.text) } else { r.text.clone() };
+                copy_to_clipboard(&t);
+                self.last_clip = Some(t);
+            } else {
+                self.last_clip = Some(paste_from_clipboard());
+            }
+        }
         match reg {
             Some('+') | Some('*') => {
                 copy_to_clipboard(&r.text);
@@ -613,7 +636,16 @@ impl Editor {
                 Reg { linewise: t.ends_with('\n'), text: t.strip_suffix('\n').unwrap_or(&t).to_string() }
             }
             Some(c) => self.regs.get(&c.to_ascii_lowercase()).cloned().unwrap_or_default(),
-            None => self.regs.get(&'"').cloned().unwrap_or_default(),
+            None => {
+                if YANK_TO_CLIPBOARD.load(std::sync::atomic::Ordering::Relaxed) {
+                    let t = paste_from_clipboard();
+                    if !t.is_empty() && Some(&t) != self.last_clip.as_ref() {
+                        // copied somewhere else since our last yank
+                        return Reg { linewise: t.ends_with('\n'), text: t.strip_suffix('\n').unwrap_or(&t).to_string() };
+                    }
+                }
+                self.regs.get(&'"').cloned().unwrap_or_default()
+            }
         }
     }
 
@@ -1120,7 +1152,7 @@ impl Editor {
         match op {
             Op::Yank => {
                 let n = text.lines().count();
-                self.set_reg(reg, text, linewise);
+                self.set_reg_op(reg, text, linewise, true);
                 if n > 2 {
                     self.msg = Some((format!("{n} lines yanked"), false));
                 }
@@ -2501,20 +2533,11 @@ fn path_candidates(token: &str) -> Vec<String> {
 }
 
 fn copy_to_clipboard(s: &str) {
-    use std::io::Write;
-    if crate::demo::dir().is_some() {
-        return;
-    }
-    if let Ok(mut c) = std::process::Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn() {
-        if let Some(mut i) = c.stdin.take() {
-            let _ = i.write_all(s.as_bytes());
-        }
-        let _ = c.wait();
-    }
+    crate::util::copy_to_clipboard(s);
 }
 
 fn paste_from_clipboard() -> String {
-    std::process::Command::new("pbpaste").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
+    crate::util::paste_from_clipboard()
 }
 
 // ---------------------------------------------------------------------------
@@ -2592,6 +2615,22 @@ mod tests {
         assert_eq!(body(&e), "bar bar bar");
         keys(&mut e, "uu");
         assert_eq!(body(&e), "bar foo foo");
+    }
+
+    #[test]
+    fn yank_uses_clipboard() {
+        let mut e = ed("one two\nthree");
+        keys(&mut e, "yiw");
+        assert_eq!(crate::util::paste_from_clipboard(), "one");
+        // copied elsewhere since: p takes it
+        crate::util::copy_to_clipboard("ext");
+        keys(&mut e, "$p");
+        assert_eq!(body(&e), "one twoext\nthree");
+        // a delete is newer than the clipboard: p takes the deleted text
+        keys(&mut e, "jdd");
+        assert_eq!(crate::util::paste_from_clipboard(), "ext");
+        keys(&mut e, "kp");
+        assert_eq!(body(&e), "one twoext\nthree");
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod editor;
 mod mail;
 mod theme;
 mod ui;
+mod readsel;
 mod util;
 
 use app::{App, EditorJob, Layout};
@@ -56,6 +57,7 @@ fn main() -> anyhow::Result<()> {
     let arg = args.get(1).cloned().unwrap_or_default();
     config::migrate_old_name();
     let (cfg, cfg_err) = Config::load();
+    editor::YANK_TO_CLIPBOARD.store(cfg.yank_to_clipboard, std::sync::atomic::Ordering::Relaxed);
     if arg == "__deliver" {
         // detached worker for one queued message (see mail/outbox.rs)
         return mail::outbox::deliver(args.get(2).map(String::as_str).unwrap_or(""));
@@ -101,6 +103,8 @@ fn main() -> anyhow::Result<()> {
     let _ = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
     let res = run(&mut terminal, &mut app);
     app.save_composer_on_exit();
+    app.composer = None;
+    app.sync_draft_lock();
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste, SetCursorStyle::DefaultUserShape);
     ratatui::restore();
     res

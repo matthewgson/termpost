@@ -28,6 +28,10 @@ split_min_width = 150
 calendar_view = "week"
 week_start = "sunday"
 day_start_hour = 8
+# Enter on an event with a Zoom or Teams link joins it in the Zoom / Teams
+# app when that is installed (false = always the browser). Meet, Webex and
+# others open in the browser.
+# meetings_in_app = true
 
 # Mark a message read after the selection rests on it (ms). -1 = never.
 mark_read_delay_ms = 900
@@ -66,6 +70,10 @@ hidden_mailboxes = ["Conversation History", "Journal", "Tasks", "Notes", "Outbox
 # the classic bottom line.
 # cmdline_popup = true
 
+# The bottom line lists the keys that work where you are (and, after g, z or
+# <Space>, the keys that can follow) when it has no message to show.
+# key_hints = true
+
 # Messages open in the compose pane in Normal mode (press i, a, A, o … to
 # type). true = start a new message in Insert mode on the To: line.
 # compose_insert = false
@@ -78,6 +86,11 @@ hidden_mailboxes = ["Conversation History", "Journal", "Tasks", "Notes", "Outbox
 # chat list takes it back until then. Messages then keeps it in Recently
 # Deleted for 30 days.
 # messages_delete_delay = 10
+
+# y (yank) copies to the system clipboard too, in the message reader and the
+# compose editor (like vim's clipboard=unnamedplus; deletes don't). p then
+# pastes what you copied elsewhere since. "+y / "+p always use it.
+# yank_to_clipboard = true
 
 # Plain-text signatures by sending address. Mail.app adds the signature you
 # chose in Mail's settings when sending natively, so set these only for

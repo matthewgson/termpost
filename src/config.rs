@@ -52,12 +52,19 @@ pub struct Config {
     /// Show the `:` / `/` command line as a popup near the top (like LazyVim)
     /// instead of on the bottom line.
     pub cmdline_popup: bool,
+    /// The keys that work where you are, on the bottom line when it has nothing else to show.
+    pub key_hints: bool,
     /// Open a new message in Insert mode (on the To: line). Default: Normal mode.
     /// Messages: mark a chat read (in Messages, which may send read
     /// receipts) once you open its conversation in termpost.
     pub messages_mark_read: bool,
     /// Seconds a deleted conversation waits (u undoes) before Messages deletes it.
     pub messages_delete_delay: u64,
+    /// `y` copies to the system clipboard too (in the reader and the compose editor).
+    pub yank_to_clipboard: bool,
+    /// Calendar: open Zoom and Teams meetings in their app (when installed)
+    /// rather than the browser.
+    pub meetings_in_app: bool,
     pub compose_insert: bool,
 }
 
@@ -98,9 +105,12 @@ impl Default for Config {
             send_method: "native".into(),
             download_dir: None,
             cmdline_popup: true,
+            key_hints: true,
             compose_insert: false,
             messages_mark_read: true,
             messages_delete_delay: 10,
+            yank_to_clipboard: true,
+            meetings_in_app: true,
         }
     }
 }

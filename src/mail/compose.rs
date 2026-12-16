@@ -30,11 +30,14 @@ pub struct DraftMeta {
     /// The Mail.app draft this was resumed from (deleted after sending).
     #[serde(default)]
     pub mail_draft: Option<MsgRef>,
+    /// That Mail draft was replaced by a newer version (`--replace`): its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<i64>,
 }
 
 impl DraftMeta {
     pub fn new(kind: &str) -> DraftMeta {
-        DraftMeta { kind: kind.into(), ref_id: None, ref_account: None, ref_mailbox: None, quote_start: None, mail_draft: None }
+        DraftMeta { kind: kind.into(), ref_id: None, ref_account: None, ref_mailbox: None, quote_start: None, mail_draft: None, replaced_by: None }
     }
 }
 
@@ -46,6 +49,116 @@ pub struct Draft {
     pub original: String,
     /// Created just now (not resumed): if it is closed untouched, throw it away.
     pub fresh: bool,
+    /// Why this copy of a Mail draft is out of date, if it is (checked before sending).
+    pub stale: Option<String>,
+    /// The user said to send it anyway.
+    pub stale_ok: bool,
+}
+
+/// Where a termpost copy of a Mail draft stands against Mail.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CopyState {
+    /// A termpost draft of its own (not a copy of a Mail draft).
+    Local,
+    /// The Mail draft it copies is still in Drafts.
+    Live,
+    /// The Mail draft was replaced (`draft --replace`) by this newer one.
+    Replaced(i64),
+    /// The Mail draft is gone and a message with this subject was sent since.
+    Sent(i64),
+    /// The Mail draft is no longer in Drafts (deleted, or saved again in Mail).
+    Gone,
+}
+
+impl CopyState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            CopyState::Local => "local",
+            CopyState::Live => "live",
+            CopyState::Replaced(_) => "replaced",
+            CopyState::Sent(_) => "sent",
+            CopyState::Gone => "orphaned",
+        }
+    }
+    pub fn stale(&self) -> bool {
+        matches!(self, CopyState::Replaced(_) | CopyState::Sent(_) | CopyState::Gone)
+    }
+    /// For people: why the copy is out of date.
+    pub fn why(&self) -> String {
+        match self {
+            CopyState::Replaced(n) => format!("the Mail draft it was copied from was replaced by a newer version (Mail draft {n})"),
+            CopyState::Sent(n) => format!("the Mail draft it was copied from is gone, and a message with this subject was sent since (Sent {n})"),
+            CopyState::Gone => "the Mail draft it was copied from is no longer in Drafts (sent, deleted, or saved again in Mail)".into(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// What's in Mail's Drafts and Sent, to tell where termpost's copies stand.
+pub struct MailDrafts {
+    live: std::collections::HashSet<i64>,
+    sent: Vec<(String, i64, i64)>, // (subject, date, id)
+}
+
+impl MailDrafts {
+    pub fn load(conn: &rusqlite::Connection, boxes: &[super::db::Mailbox]) -> MailDrafts {
+        use super::db::{self, Scope};
+        let live = db::load_messages(conn, &Scope::AllDrafts, boxes, "", 500).unwrap_or_default().iter().map(|r| r.id).collect();
+        let sent = db::load_messages(conn, &Scope::AllSent, boxes, "", 300).unwrap_or_default().into_iter().map(|r| (r.subject.trim().to_lowercase(), r.date, r.id)).collect();
+        MailDrafts { live, sent }
+    }
+
+    pub fn state(&self, meta: &DraftMeta, path: &Path, subject: &str) -> CopyState {
+        let Some(md) = &meta.mail_draft else { return CopyState::Local };
+        if self.live.contains(&md.id) {
+            return CopyState::Live;
+        }
+        if let Some(n) = meta.replaced_by {
+            return CopyState::Replaced(n);
+        }
+        let since = std::fs::metadata(path).and_then(|m| m.created()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let subj = subject.trim().to_lowercase();
+        match self.sent.iter().filter(|s| s.0 == subj && s.1 >= since - 60).max_by_key(|s| s.1) {
+            Some(s) => CopyState::Sent(s.2),
+            None => CopyState::Gone,
+        }
+    }
+}
+
+/// A draft file's meta (the .json beside it).
+pub fn load_meta(path: &Path) -> Option<DraftMeta> {
+    serde_json::from_str(&std::fs::read_to_string(path.with_extension("json")).ok()?).ok()
+}
+
+/// `--replace OLD` saved NEW: copies of OLD are out of date.
+pub fn mark_replaced(old: i64, new: i64) -> usize {
+    let mut n = 0;
+    for (p, ..) in list_drafts() {
+        if let Some(mut m) = load_meta(&p).filter(|m| m.mail_draft.as_ref().is_some_and(|d| d.id == old)) {
+            m.replaced_by = Some(new);
+            if serde_json::to_string(&m).ok().and_then(|s| std::fs::write(p.with_extension("json"), s).ok()).is_some() {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// The pid of the termpost that has this draft open in its compose pane.
+pub fn open_by(path: &Path) -> Option<u32> {
+    let pid: u32 = std::fs::read_to_string(path.with_extension("lock")).ok()?.trim().parse().ok()?;
+    let alive = std::process::Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).contains("termpost")).unwrap_or(false);
+    alive.then_some(pid)
+}
+
+/// Mark the draft as open in this process's compose pane (or not).
+pub fn set_open(path: &Path, open: bool) {
+    let lock = path.with_extension("lock");
+    if open {
+        let _ = std::fs::write(lock, std::process::id().to_string());
+    } else if std::fs::read_to_string(&lock).ok().map(|s| s.trim() == std::process::id().to_string()).unwrap_or(false) {
+        let _ = std::fs::remove_file(lock);
+    }
 }
 
 pub fn fmt_addr(name: &str, addr: &str) -> String {
@@ -169,7 +282,7 @@ pub fn write_draft(t: Template) -> Result<Draft> {
     std::fs::write(&path, &s)?;
     std::fs::write(path.with_extension("json"), serde_json::to_string(&t.meta)?)?;
     let cursor_line = if t.to.is_empty() { 2 } else { body_line };
-    Ok(Draft { path, meta: t.meta, cursor_line, original: s, fresh: true })
+    Ok(Draft { path, meta: t.meta, cursor_line, original: s, fresh: true, stale: None, stale_ok: false })
 }
 
 /// A draft file's text with plain `\n` line ends. Neovim's mail ftplugin
@@ -185,12 +298,13 @@ pub fn load_draft(path: &Path) -> Result<Draft> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| DraftMeta::new("new"));
-    Ok(Draft { path: path.to_path_buf(), meta, cursor_line: 8, original, fresh: false })
+    Ok(Draft { path: path.to_path_buf(), meta, cursor_line: 8, original, fresh: false, stale: None, stale_ok: false })
 }
 
 pub fn discard(path: &Path) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(path.with_extension("json"));
+    let _ = std::fs::remove_file(path.with_extension("lock"));
 }
 
 /// termpost's drafts: (path, subject, To, Cc).
