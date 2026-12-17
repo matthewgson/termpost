@@ -129,6 +129,46 @@ fn cls(lines: &[String], p: Pos) -> Class {
     if len(lines, p.line) == 0 { Class::Punct } else { class(char_at(lines, p)) }
 }
 
+/// A flash jump (`s` in the reader's cursor mode): the characters typed, and
+/// where they are on screen, nearest first, with labels.
+#[derive(Clone, Debug, Default)]
+pub struct Flash {
+    pub pat: Vec<char>,
+    pub matches: Vec<(Pos, Option<char>)>,
+}
+
+const FLASH_LABELS: &str = "asdfghjklqwertyuiopzxcvbnm";
+
+/// Where `pat` appears in lines `first..last`, nearest to `cur` first. Labels
+/// skip any letter that could continue the search (so typing more is safe).
+/// Case is ignored unless `pat` has a capital.
+pub fn flash_matches(lines: &[String], first: usize, last: usize, cur: Pos, pat: &[char]) -> Vec<(Pos, Option<char>)> {
+    let smart = pat.iter().any(|c| c.is_uppercase());
+    let low = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let eq = |a: char, b: char| if smart { a == b } else { low(a) == low(b) };
+    let mut found: Vec<(usize, usize, Pos)> = Vec::new();
+    let mut next = std::collections::HashSet::new();
+    for (l, line) in lines.iter().enumerate().take(last).skip(first) {
+        let cs: Vec<char> = line.chars().collect();
+        for x in 0..cs.len() {
+            if x + pat.len() > cs.len() || pat.is_empty() || !pat.iter().zip(&cs[x..]).all(|(&a, &b)| eq(a, b)) {
+                continue;
+            }
+            let p = Pos { line: l, col: x };
+            if p == cur {
+                continue;
+            }
+            if let Some(&n) = cs.get(x + pat.len()) {
+                next.insert(low(n));
+            }
+            found.push((l.abs_diff(cur.line), x.abs_diff(cur.col), p));
+        }
+    }
+    found.sort();
+    let mut labels = FLASH_LABELS.chars().filter(|c| !next.contains(c));
+    found.into_iter().map(|(.., p)| (p, labels.next())).collect()
+}
+
 pub fn word_forward(lines: &[String], mut p: Pos) -> Pos {
     let start = cls(lines, p);
     let line0 = p.line;

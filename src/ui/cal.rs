@@ -278,14 +278,21 @@ fn grid(buf: &mut Buffer, app: &mut App, r: Rect, days: &[NaiveDate]) {
         let sel = *d == app.cal.cursor;
         let st = if sel && n > 1 { Style::default().bg(t.bg_hl) } else { Style::default() };
         fill(buf, Rect { x, y: r.y, width: col_w, height: 1 }, st);
+        // "Thu 17", or "T 17" or just "17" when the column is narrow, so a
+        // date is never cut short or spills into the next day's column.
+        let num = if is_today { format!(" {} ", d.day()) } else { d.day().to_string() };
+        let avail = col_w.saturating_sub(1) as usize;
         let wd = d.format("%a").to_string();
-        let num = format!("{}", d.day());
-        let xx = put(buf, x + 1, r.y, &wd, 4, st.fg(if is_today { t.red } else { t.comment }));
-        if is_today {
-            put(buf, xx + 1, r.y, &format!(" {num} "), 4, Style::default().bg(t.red).fg(t.text_on(t.red)).add_modifier(Modifier::BOLD));
+        let wd = if wd.len() + 1 + num.len() <= avail {
+            wd
+        } else if 2 + num.len() <= avail {
+            wd[..1].to_string()
         } else {
-            put(buf, xx + 1, r.y, &num, 3, st.fg(t.fg).add_modifier(Modifier::BOLD));
-        }
+            String::new()
+        };
+        let xx = if wd.is_empty() { x } else { put(buf, x + 1, r.y, &wd, 4, st.fg(if is_today { t.red } else { t.comment })) };
+        let nst = if is_today { Style::default().bg(t.red).fg(t.text_on(t.red)) } else { st.fg(t.fg) };
+        put(buf, xx + 1, r.y, &num, avail.saturating_sub((xx - x) as usize), nst.add_modifier(Modifier::BOLD));
     }
 
     // all-day lane

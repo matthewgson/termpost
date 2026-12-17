@@ -65,6 +65,8 @@ pub struct Config {
     /// Calendar: open Zoom and Teams meetings in their app (when installed)
     /// rather than the browser.
     pub meetings_in_app: bool,
+    /// The compose editor's `s` jumps like flash.nvim (false: vim's `s`).
+    pub flash: bool,
     pub compose_insert: bool,
 }
 
@@ -111,6 +113,7 @@ impl Default for Config {
             messages_delete_delay: 10,
             yank_to_clipboard: true,
             meetings_in_app: true,
+            flash: true,
         }
     }
 }

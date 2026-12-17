@@ -58,6 +58,7 @@ fn main() -> anyhow::Result<()> {
     config::migrate_old_name();
     let (cfg, cfg_err) = Config::load();
     editor::YANK_TO_CLIPBOARD.store(cfg.yank_to_clipboard, std::sync::atomic::Ordering::Relaxed);
+    editor::FLASH.store(cfg.flash, std::sync::atomic::Ordering::Relaxed);
     if arg == "__deliver" {
         // detached worker for one queued message (see mail/outbox.rs)
         return mail::outbox::deliver(args.get(2).map(String::as_str).unwrap_or(""));

@@ -55,6 +55,10 @@ pub fn draw(f: &mut Frame, app: &mut App, r: Rect) {
     let in_header = c.ed.cur.y < c.ed.header_end();
     let hint = match c.ed.mode {
         _ if !focused => "<C-l> or click to keep writing".to_string(),
+        _ if c.ed.flash.is_some() => {
+            let pat: String = c.ed.flash.as_ref().map(|f| f.pat.iter().collect()).unwrap_or_default();
+            if pat.is_empty() { "flash: type what to jump to · Esc cancel".to_string() } else { format!("flash “{pat}”: type a label to jump · more letters narrow it · Enter nearest · Esc cancel") }
+        }
         VMode::Insert | VMode::Replace if in_header => "Tab complete · Enter next field · Esc normal mode".to_string(),
         VMode::Insert | VMode::Replace => "Esc normal mode · <C-n> complete word · <C-r>\" paste".to_string(),
         VMode::Visual | VMode::VisualLine => "d delete · y yank · c change · ~ u U case · Esc cancel".to_string(),
@@ -81,6 +85,10 @@ pub fn draw(f: &mut Frame, app: &mut App, r: Rect) {
     let key_style = Style::default().fg(t.comment);
     let dim_style = Style::default().fg(t.comment);
     let mut cursor_xy = None;
+    // flash: the text dims, matches stand out, labels sit just after them
+    let flash = ed.flash.as_ref().map(|f| (f.pat.len(), f.matches.clone()));
+    let flash_match = Style::default().fg(t.fg).bg(blend(t.aqua, t.bg, 0.35));
+    let flash_label = Style::default().fg(t.bg).bg(t.red).add_modifier(Modifier::BOLD);
 
     for (i, row) in rows.iter().enumerate().skip(ed.scroll).take(tr.height as usize) {
         let y = tr.y + (i - ed.scroll) as u16;
@@ -113,6 +121,12 @@ pub fn draw(f: &mut Frame, app: &mut App, r: Rect) {
             let mut st = if colon.map(|c| xi <= c).unwrap_or(false) { key_style } else { base };
             if on_cursor_line {
                 st = st.bg(cursorline.bg.unwrap_or(t.bg));
+            }
+            if let Some((n, ms)) = &flash {
+                st = st.fg(blend(t.comment, t.bg, 0.7));
+                if ms.iter().any(|(p, _)| p.y == row.y && xi >= p.x && xi < p.x + n) {
+                    st = flash_match;
+                }
             }
             if matches.iter().any(|&(a, b)| xi >= a && xi < b) {
                 st = st.bg(match_bg);
@@ -163,6 +177,15 @@ pub fn draw(f: &mut Frame, app: &mut App, r: Rect) {
             }
         }
         buf.set_line(tr.x, y, &Line::from(spans), tr.width);
+        if let Some((n, ms)) = &flash {
+            for (p, label) in ms.iter().filter(|(p, _)| p.y == row.y && p.x >= row.start && p.x < row.end) {
+                let Some(l) = label else { continue };
+                let at = (p.x + n).min(line.len());
+                let cx: usize = line[row.start..at.max(row.start)].iter().map(|&c| char_width(c)).sum();
+                let cx = cx.min(tr.width.saturating_sub(1) as usize);
+                buf.set_string(tr.x + cx as u16, y, l.to_string(), flash_label);
+            }
+        }
     }
 
     // a scroll position like the reader's

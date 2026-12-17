@@ -653,6 +653,25 @@ fn reader(buf: &mut Buffer, app: &mut App, r: Rect) {
             }
         }
     }
+    // flash: matches stand out, labels sit just after them
+    if let Some(f) = rd.flash.as_ref() {
+        let n = f.pat.len();
+        for (p, label) in &f.matches {
+            if p.line < scroll || p.line >= scroll + r.height as usize {
+                continue;
+            }
+            let line = &rd.plain[p.line];
+            let y = r.y + (p.line - scroll) as u16;
+            let (a, b) = crate::readsel::cells_of(line, p.col, p.col + n);
+            if a < inner_w {
+                buf.set_style(Rect { x: x0 + a as u16, y, width: (b.min(inner_w) - a).max(1) as u16, height: 1 }, Style::default().fg(t.fg).bg(blend(t.aqua, t.bg, 0.35)));
+            }
+            if let Some(l) = label {
+                let b = b.min(inner_w.saturating_sub(1));
+                buf.set_string(x0 + b as u16, y, l.to_string(), Style::default().fg(t.bg).bg(t.red).add_modifier(Modifier::BOLD));
+            }
+        }
+    }
     // scroll indicator
     if lines.len() > r.height as usize {
         let pct = if max == 0 { 100 } else { scroll * 100 / max };

@@ -868,7 +868,7 @@ fn key_hints_where(app: &App) -> (Vec<(&'static str, &'static str)>, bool) {
             let rd = app.mail.as_ref().and_then(|m| m.reader.as_ref());
             match rd.and_then(|r| r.sel.as_ref()).filter(|s| !s.mouse) {
                 Some(s) if !s.active => {
-                    return (vec![("h j k l w b e { }", "move"), ("v", "select from here"), ("V", "select lines"), ("Esc", "done")], false);
+                    return (vec![("h j k l w b e { }", "move"), ("s", "jump (flash)"), ("v", "select from here"), ("V", "select lines"), ("Esc", "done")], false);
                 }
                 Some(_) => return (vec![("y", "copy"), ("o", "other end"), ("ip", "paragraph"), ("v V", "chars / lines"), ("Esc", "back to cursor")], false),
                 None => {}
@@ -1158,7 +1158,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("h j k l w b e 0 ^ $", "move (counts work: 3w, 5j) · gj gk by screen line"),
             ("f t F T ; ,  % { }", "find in line · repeat · matching bracket · paragraph"),
             ("gg G  <C-d> <C-u>", "top / bottom · half page"),
-            ("d c y + motion", "delete / change / yank: dw ciw da( yy dd cc D C x s"),
+            ("s", "flash jump: type a letter or two of where to go, then its label (ds… ys… too)"),
+            ("d c y + motion", "delete / change / yank: dw ciw da( yy dd cc D C x"),
             ("p P  u <C-r>  .", "put · undo · redo · repeat last change"),
             ("J r R ~ gu gU", "join · replace · overwrite · case"),
             ("/ ? n N * #", "search  (:noh clears)   :%s/old/new/g  replace"),

@@ -175,6 +175,8 @@ pub struct Reader {
     /// Where the left button went down, on screen and in the text (a click
     /// acts on release, a drag selects).
     pub press: Option<(u16, u16, crate::readsel::Pos)>,
+    /// `s` in cursor mode: a flash jump in progress.
+    pub flash: Option<crate::readsel::Flash>,
 }
 
 #[derive(Clone)]
@@ -1676,6 +1678,7 @@ impl App {
             origin: (0, 0),
             sel: None,
             press: None,
+            flash: None,
         });
         // all of them (newest first, so the top card appears at once): the
         // attachment list and links span the whole conversation
@@ -2504,6 +2507,22 @@ impl App {
         self.keep_slot_visible();
     }
 
+    /// j / k on a selected event: the slot right below its end (or right
+    /// above its start), instead of a step that stays inside it.
+    fn slot_past_event(&self, dir: i32) -> Option<u32> {
+        let e = self.selected_event().filter(|e| !e.all_day)?;
+        let step = self.slot_step();
+        let ds = util::day_start_ts(self.cal.cursor);
+        let to_min = |ts: i64| ((ts - ds) / 60).clamp(0, 24 * 60) as u32;
+        if dir > 0 {
+            let end = to_min(e.end_ts()).div_ceil(step) * step;
+            (end > self.cal.slot + step).then_some(end)
+        } else {
+            let start = to_min(e.start_ts()) / step * step;
+            (start < self.cal.slot).then(|| start.saturating_sub(step))
+        }
+    }
+
     fn keep_slot_visible(&mut self) {
         let rph = self.cal.rows_per_hour.max(1);
         let visible_min = (self.cal.grid_rows as u32 * 60 / rph).max(60);
@@ -3044,6 +3063,51 @@ impl App {
     // -----------------------------------------------------------------------
     // Visual mode in the reader (v / V)
 
+    /// Keys while a flash jump is on in the reader: letters search, a label jumps.
+    fn reader_flash_key(&mut self, key: &str) {
+        let Some(r) = self.reader_mut() else { return };
+        let Some(mut f) = r.flash.take() else { return };
+        let jump = match key {
+            "<Esc>" | "<C-c>" => None,
+            "<BS>" => {
+                if f.pat.pop().is_some() {
+                    f.matches = crate::readsel::flash_matches(&r.plain, r.scroll, r.scroll + r.height, r.sel.as_ref().map(|s| s.cur).unwrap_or_default(), &f.pat);
+                    r.flash = Some(f);
+                }
+                None
+            }
+            "<CR>" => f.matches.first().map(|m| m.0),
+            k => {
+                let c = if k == "<Space>" { Some(' ') } else { Some(k).filter(|k| k.chars().count() == 1).and_then(|k| k.chars().next()) };
+                let Some(c) = c else {
+                    r.flash = Some(f);
+                    return;
+                };
+                if let Some(m) = (!f.pat.is_empty()).then(|| f.matches.iter().find(|m| m.1 == Some(c))).flatten() {
+                    Some(m.0)
+                } else {
+                    f.pat.push(c);
+                    f.matches = crate::readsel::flash_matches(&r.plain, r.scroll, r.scroll + r.height, r.sel.as_ref().map(|s| s.cur).unwrap_or_default(), &f.pat);
+                    if f.matches.is_empty() {
+                        let pat: String = f.pat.iter().collect();
+                        return self.notify(format!("No match for “{pat}” on screen"), Level::Warn);
+                    }
+                    r.flash = Some(f);
+                    None
+                }
+            }
+        };
+        if let Some(p) = jump {
+            if let Some(s) = r.sel.as_mut() {
+                s.cur = p;
+                s.want = p.col;
+                if !s.active {
+                    s.anchor = p;
+                }
+            }
+        }
+    }
+
     fn reader_visual_on(&self) -> bool {
         self.mail.as_ref().and_then(|m| m.reader.as_ref()).and_then(|r| r.sel.as_ref()).map(|s| !s.mouse).unwrap_or(false)
     }
@@ -3233,6 +3297,9 @@ impl App {
             self.preview_theme();
             return;
         }
+        if self.focus == Focus::Reader && self.mail.as_ref().and_then(|m| m.reader.as_ref()).is_some_and(|r| r.flash.is_some()) {
+            return self.reader_flash_key(&key);
+        }
         if self.focus == Focus::Compose && self.pending.is_empty() {
             let Some(c) = self.composer.as_mut() else {
                 self.focus = Focus::List;
@@ -3258,7 +3325,8 @@ impl App {
         // Enter / e on a message in a Drafts mailbox: continue writing it here;
         // S: send it as it is (after the usual confirmation).
         let link_chosen = self.focus == Focus::Reader && self.selected_link().is_some();
-        if (key == "<CR>" || key == "e" || key == "S") && self.pending.is_empty() && matches!(self.focus, Focus::List | Focus::Reader) && !(key == "<CR>" && link_chosen) {
+        let cursor_mode = self.focus == Focus::Reader && self.reader_visual_on();
+        if (key == "<CR>" || key == "e" || key == "S") && self.pending.is_empty() && matches!(self.focus, Focus::List | Focus::Reader) && !(key == "<CR>" && link_chosen) && !cursor_mode {
             if let Some(row) = self.draft_under_cursor() {
                 return if key == "S" { self.send_mail_draft(row) } else { self.resume_mail_draft(row) };
             }
@@ -3292,6 +3360,12 @@ impl App {
         if self.focus == Focus::Reader && self.reader_visual_on() {
             // leader keys, tabs, panes and : still work, and end the selection
             let global = seq.starts_with("<Space>") || seq.starts_with("<C-w>") || matches!(seq.as_str(), ":" | "?" | "gt" | "gT" | "<C-h>" | "<C-l>");
+            if seq == "s" && crate::editor::FLASH.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(r) = self.reader_mut() {
+                    r.flash = Some(crate::readsel::Flash::default());
+                }
+                return self.notify("flash: type where to jump, then its label · Esc cancel", Level::Info);
+            }
             if !global {
                 return self.reader_visual_key(&seq, count);
             }
@@ -3807,7 +3881,7 @@ impl App {
             "l" | "<Right>" => self.cal_move_days(1),
             "j" | "<Down>" => match view {
                 CalView::Day | CalView::Week => {
-                    self.cal.slot = (self.cal.slot + step).min(24 * 60 - step);
+                    self.cal.slot = self.slot_past_event(1).unwrap_or(self.cal.slot + step).min(24 * 60 - step);
                     self.sync_slot_selection();
                 }
                 CalView::Month | CalView::Year => self.cal_move_days(7),
@@ -3818,7 +3892,7 @@ impl App {
             },
             "k" | "<Up>" => match view {
                 CalView::Day | CalView::Week => {
-                    self.cal.slot = self.cal.slot.saturating_sub(step);
+                    self.cal.slot = self.slot_past_event(-1).unwrap_or(self.cal.slot.saturating_sub(step));
                     self.sync_slot_selection();
                 }
                 CalView::Month | CalView::Year => self.cal_move_days(-7),

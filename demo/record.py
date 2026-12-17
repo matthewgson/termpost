@@ -2,6 +2,8 @@
 """Record the GIFs in docs/media from `termpost demo` (made-up data).
 
     cargo build --release && python3 demo/record.py [scene ...]
+    python3 demo/record.py themes   # a screenshot per colour scheme
+
 
 Needs vhs (https://github.com/charmbracelet/vhs), ffmpeg, ImageMagick, jq
 and the JetBrainsMono Nerd Font. Each scene is a list of steps; the script
@@ -326,10 +328,51 @@ def agent():
     return s
 
 
+THEMES_OUT = OUT / "themes"
+
+
+def themes():
+    """One screenshot of the mail view per colour scheme, for the README."""
+    names = [t["name"] for t in __import__("json").loads(
+        subprocess.check_output([str(BIN / "termpost"), "themes"]))]
+    THEMES_OUT.mkdir(parents=True, exist_ok=True)
+    s = Scene("themes", "")
+    s.lines = ["Hide"]
+    for n in names:
+        s.lines += [f'Type "TERMPOST_DEMO_THEME={n} termpost demo mail"', "Enter", "Sleep 2.5s",
+                    'Type "jj"', "Sleep 0.3s", 'Type "l"', "Sleep 0.5s", 'Type "h"', "Sleep 5.5s",
+                    f'Screenshot "{WORK / (n + ".png")}"', "Sleep 0.3s",
+                    "Space", 'Type "qq"', "Sleep 1s", 'Type "clear"', "Enter", "Sleep 0.3s"]
+    s.lines += ["Show", "Sleep 0.2s"]
+    mp4 = WORK / "themes.mp4"
+    tape = WORK / "themes.tape"
+    tape.write_text(s.tape(mp4).replace("Set Padding 10", "Set Padding 0"))
+    print(f"[themes] {len(names)} screenshots…", flush=True)
+    subprocess.run(["vhs", str(tape)], check=True, cwd=WORK, stdout=subprocess.DEVNULL)
+    # VHS leaves a margin in its own background colour round the terminal:
+    # find it on a light theme and crop it off every screenshot.
+    light = WORK / "catppuccin-latte.png"
+    box = subprocess.check_output(["magick", str(light), "-fuzz", "3%", "-trim", "-format", "%wx%h%X%Y", "info:"],
+                                  text=True).strip() if light.exists() else None
+    for n in names:
+        out = THEMES_OUT / f"{n}.png"
+        crop = ["-crop", box, "+repage"] if box else []
+        subprocess.run(["magick", str(WORK / f"{n}.png"), *crop, "-resize", "960x", "-strip", "+dither", "-colors", "160",
+                        "-define", "png:compression-level=9", str(out)], check=True)
+    print(f"[themes] {THEMES_OUT.relative_to(ROOT)}/*.png")
+
+
+def scene_or_themes(n):
+    if n == "themes":
+        themes()
+    else:
+        render(SCENES[n]())
+
+
 SCENES = {f.__name__: f for f in [mail, reply, attachments, search, calendar, split, agent]}
 
 if __name__ == "__main__":
     names = sys.argv[1:] or list(SCENES)
     for n in names:
-        render(SCENES[n]())
+        scene_or_themes(n)
     shutil.rmtree(WORK, ignore_errors=True)

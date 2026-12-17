@@ -35,7 +35,8 @@ third-party mail clients. termpost never sees a password or an OAuth token.
 * **Feels like Neovim**: `hjkl`, counts, `gg`/`G`, `dd`, `za`, `:`
   commands in a LazyVim-style popup with completion (`Tab`) and history
   (`Up`), a LazyVim-style which-key menu for `<Space>`, `g`, `z` and
-  `<C-w>`, and a lualine-style statusline.
+  `<C-w>`, a lualine-style statusline, and flash.nvim-style `s` jumps
+  in the compose pane and when copying from a message.
   `cmdline_popup = false` puts the command line back on the bottom row.
 * **Messages**: iMessage, SMS and RCS conversations with contact names,
   reactions, replies, attachments and read receipts. Send text and files,
@@ -49,7 +50,7 @@ third-party mail clients. termpost never sees a password or an OAuth token.
 * **Attachments up front**: a paperclip and the file name in the list, an
   "Attachments" filter for any mailbox, and every file of a conversation
   listed at the top, one key from your Downloads folder.
-* **23 colour schemes**, previewed live as you browse them.
+* **23 colour schemes**, previewed live as you browse them ([see them all](#themes)).
 * **Fast**: about 5 ms to the first frame and a third of a millisecond per
   keypress. Searching all of a 28k-message mailbox takes about 4 ms. See
   [Speed](#speed).
@@ -169,7 +170,8 @@ files) and the first file's name at the start of the preview.
 **Copying text**: `v` in the reader shows a cursor. Move it to where the
 text starts with `h j k l w b e 0 ^ $ { } gg G` and the page keys, or click
 there, then press `v` again to select (or `V` for whole lines). `o` jumps to
-the other end of the selection and `ip` takes the whole paragraph. `y` copies
+the other end of the selection and `ip` takes the whole paragraph; `s`
+jumps like flash.nvim (type a letter or two, then the label). `y` copies
 it to the system clipboard and leaves the cursor at its start; `Esc` goes
 back to the cursor, and `Esc` again leaves. Dragging with the mouse selects too, and
 the selection is copied when you let go, as with a terminal's own selection.
@@ -200,7 +202,8 @@ through Mail in the background. A file that is already in Downloads is not
 saved twice; a different file with the same name gets ` (1)` added.
 
 **Calendar**: `1-5` (or `D W M Y A`) day / week / month / year / agenda ·
-`h/l` day · `j/k` time (or week) · `H/L` previous/next period · `t` today ·
+`h/l` day · `j/k` time (or week; with an event chosen, the slot just after
+or before it) · `H/L` previous/next period · `t` today ·
 `Tab` cycle events · `K` details · `o` new event · `O` new all-day ·
 `e` edit · `dd` delete · `<Space>C` show/hide calendars.
 
@@ -230,10 +233,51 @@ you move through the list. `Enter` keeps the highlighted theme and saves it
 to your config, and `Esc` puts the old one back. `:theme nord` switches to a
 theme directly.
 
-gruvbox · gruvbox-light · tokyonight (night, storm, moon, day) · catppuccin
-(mocha, macchiato, frappé, latte) · kanagawa (wave, dragon) · rose-pine
-(main, moon, dawn) · nord · everforest · onedark · dracula · nightfox ·
-github-dark · solarized (dark, light)
+All 23, on the same demo mailbox (click one for the full size):
+
+<table>
+<tr>
+<td align="center"><a href="docs/media/themes/gruvbox.png"><img src="docs/media/themes/gruvbox.png" alt="termpost in the gruvbox theme" width="290"></a><br><code>gruvbox</code> <sub>dark, warm retro</sub></td>
+<td align="center"><a href="docs/media/themes/gruvbox-light.png"><img src="docs/media/themes/gruvbox-light.png" alt="termpost in the gruvbox-light theme" width="290"></a><br><code>gruvbox-light</code> <sub>light, warm retro</sub></td>
+<td align="center"><a href="docs/media/themes/tokyonight.png"><img src="docs/media/themes/tokyonight.png" alt="termpost in the tokyonight theme" width="290"></a><br><code>tokyonight</code> <sub>night: deep blue</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="docs/media/themes/tokyonight-storm.png"><img src="docs/media/themes/tokyonight-storm.png" alt="termpost in the tokyonight-storm theme" width="290"></a><br><code>tokyonight-storm</code> <sub>storm: blue-grey</sub></td>
+<td align="center"><a href="docs/media/themes/tokyonight-moon.png"><img src="docs/media/themes/tokyonight-moon.png" alt="termpost in the tokyonight-moon theme" width="290"></a><br><code>tokyonight-moon</code> <sub>moon: soft violet</sub></td>
+<td align="center"><a href="docs/media/themes/tokyonight-day.png"><img src="docs/media/themes/tokyonight-day.png" alt="termpost in the tokyonight-day theme" width="290"></a><br><code>tokyonight-day</code> <sub>light</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="docs/media/themes/catppuccin.png"><img src="docs/media/themes/catppuccin.png" alt="termpost in the catppuccin theme" width="290"></a><br><code>catppuccin</code> <sub>mocha: darkest</sub></td>
+<td align="center"><a href="docs/media/themes/catppuccin-macchiato.png"><img src="docs/media/themes/catppuccin-macchiato.png" alt="termpost in the catppuccin-macchiato theme" width="290"></a><br><code>catppuccin-macchiato</code> <sub>macchiato: dark</sub></td>
+<td align="center"><a href="docs/media/themes/catppuccin-frappe.png"><img src="docs/media/themes/catppuccin-frappe.png" alt="termpost in the catppuccin-frappe theme" width="290"></a><br><code>catppuccin-frappe</code> <sub>frappé: muted dark</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="docs/media/themes/catppuccin-latte.png"><img src="docs/media/themes/catppuccin-latte.png" alt="termpost in the catppuccin-latte theme" width="290"></a><br><code>catppuccin-latte</code> <sub>latte: light</sub></td>
+<td align="center"><a href="docs/media/themes/kanagawa.png"><img src="docs/media/themes/kanagawa.png" alt="termpost in the kanagawa theme" width="290"></a><br><code>kanagawa</code> <sub>wave: ink and indigo</sub></td>
+<td align="center"><a href="docs/media/themes/kanagawa-dragon.png"><img src="docs/media/themes/kanagawa-dragon.png" alt="termpost in the kanagawa-dragon theme" width="290"></a><br><code>kanagawa-dragon</code> <sub>dragon: dark, earthy</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="docs/media/themes/rose-pine.png"><img src="docs/media/themes/rose-pine.png" alt="termpost in the rose-pine theme" width="290"></a><br><code>rose-pine</code> <sub>main: dark, soho vibes</sub></td>
+<td align="center"><a href="docs/media/themes/rose-pine-moon.png"><img src="docs/media/themes/rose-pine-moon.png" alt="termpost in the rose-pine-moon theme" width="290"></a><br><code>rose-pine-moon</code> <sub>moon: dark violet</sub></td>
+<td align="center"><a href="docs/media/themes/rose-pine-dawn.png"><img src="docs/media/themes/rose-pine-dawn.png" alt="termpost in the rose-pine-dawn theme" width="290"></a><br><code>rose-pine-dawn</code> <sub>dawn: light</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="docs/media/themes/nord.png"><img src="docs/media/themes/nord.png" alt="termpost in the nord theme" width="290"></a><br><code>nord</code> <sub>arctic blue-grey</sub></td>
+<td align="center"><a href="docs/media/themes/everforest.png"><img src="docs/media/themes/everforest.png" alt="termpost in the everforest theme" width="290"></a><br><code>everforest</code> <sub>dark, soft green</sub></td>
+<td align="center"><a href="docs/media/themes/onedark.png"><img src="docs/media/themes/onedark.png" alt="termpost in the onedark theme" width="290"></a><br><code>onedark</code> <sub>Atom's classic dark</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="docs/media/themes/dracula.png"><img src="docs/media/themes/dracula.png" alt="termpost in the dracula theme" width="290"></a><br><code>dracula</code> <sub>dark, vivid</sub></td>
+<td align="center"><a href="docs/media/themes/nightfox.png"><img src="docs/media/themes/nightfox.png" alt="termpost in the nightfox theme" width="290"></a><br><code>nightfox</code> <sub>dark blue, from nightfox.nvim</sub></td>
+<td align="center"><a href="docs/media/themes/github-dark.png"><img src="docs/media/themes/github-dark.png" alt="termpost in the github-dark theme" width="290"></a><br><code>github-dark</code> <sub>GitHub's dark default</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="docs/media/themes/solarized-dark.png"><img src="docs/media/themes/solarized-dark.png" alt="termpost in the solarized-dark theme" width="290"></a><br><code>solarized-dark</code> <sub>Solarized dark</sub></td>
+<td align="center"><a href="docs/media/themes/solarized-light.png"><img src="docs/media/themes/solarized-light.png" alt="termpost in the solarized-light theme" width="290"></a><br><code>solarized-light</code> <sub>Solarized light</sub></td>
+</tr>
+</table>
+
+<sub>Made with `python3 demo/record.py themes`.</sub>
 
 `transparent = true` in the config lets your terminal's background show
 through.
@@ -252,7 +296,10 @@ objects (`ciw`, `dap`, `yi(`…), registers, `.`, `u`/`<C-r>`, `/` search and
 `:%s/old/new/g`. `y` also copies to the macOS clipboard, and `p` pastes
 what you copied in another app since; deletes stay in termpost's registers
 (`yank_to_clipboard = false` keeps yanks in termpost too; `"+y` / `"+p` always
-use the clipboard). The cursor is a bar in
+use the clipboard). `s` jumps like flash.nvim: type a letter or two of where
+you want to go, and each match on screen gets a label; type the label to jump
+there. It works after an operator too (`ds…` deletes up to the match) and in
+visual mode (`flash = false` gives `s` back to vim's substitute). The cursor is a bar in
 Insert mode and a block in Normal mode. A message opens in Normal mode
 (`compose_insert = true` in the config starts new ones in Insert mode on the
 To: line). `?` lists the keys.

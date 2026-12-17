@@ -148,6 +148,8 @@ enum Mot {
     ScreenTop,
     ScreenMid,
     ScreenBot,
+    /// Where a flash jump chose.
+    Jump,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -203,6 +205,22 @@ fn cls(c: char, big: bool) -> u8 {
 /// `y` copies to the system clipboard too (config `yank_to_clipboard`).
 pub static YANK_TO_CLIPBOARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// `s` jumps like flash.nvim (config `flash`); false = vim's `s` (substitute a character).
+pub static FLASH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Labels, in the order the nearest matches get them (flash.nvim's).
+const FLASH_LABELS: &str = "asdfghjklqwertyuiopzxcvbnm";
+
+/// A flash jump in progress: `s`, then characters to search for on screen,
+/// then a match's label to jump there.
+pub struct Flash {
+    pub pat: Vec<char>,
+    /// Matches on screen, nearest first: where they start, and their label.
+    pub matches: Vec<(Pos, Option<char>)>,
+    /// What was typed before `s` (an operator, a count, a register): it acts on the jump.
+    prefix: Vec<String>,
+}
+
 pub struct Editor {
     pub lines: Vec<Vec<char>>,
     pub cur: Pos,
@@ -238,6 +256,9 @@ pub struct Editor {
     last_visual: Option<(usize, usize)>,
     /// `<C-r>` in insert mode waits for a register name.
     ins_reg: bool,
+    pub flash: Option<Flash>,
+    /// Where the last flash jump went (the `<jump>` motion).
+    jump_to: Option<Pos>,
 }
 
 impl Editor {
@@ -274,6 +295,8 @@ impl Editor {
             history: Vec::new(),
             last_visual: None,
             ins_reg: false,
+            flash: None,
+            jump_to: None,
         }
     }
 
@@ -993,6 +1016,11 @@ impl Editor {
                 let y = p.y.saturating_sub(n);
                 (pos(y, self.first_nonblank(y)), Kind::Line)
             }
+            // forward jumps include the target (like f), backward ones don't (like F)
+            Mot::Jump => {
+                let q = self.jump_to?;
+                (q, if q > p { Kind::Incl } else { Kind::Excl })
+            }
             Mot::ScreenTop | Mot::ScreenMid | Mot::ScreenBot => {
                 let rows = self.layout();
                 let h = self.height.max(1).min(rows.len().saturating_sub(self.scroll).max(1));
@@ -1287,6 +1315,13 @@ impl Editor {
         if self.prompt.is_some() {
             return self.prompt_key(key);
         }
+        if self.flash.is_some() {
+            return self.flash_key(key);
+        }
+        if key == "s" && matches!(self.mode, VMode::Normal | VMode::Visual | VMode::VisualLine) && self.flash_can_start() {
+            self.flash = Some(Flash { pat: vec![], matches: vec![], prefix: std::mem::take(&mut self.keys) });
+            return Resp::Handled;
+        }
         match self.mode {
             VMode::Insert | VMode::Replace => {
                 if let Some(r) = self.rec.as_mut().filter(|_| !self.replaying) {
@@ -1320,6 +1355,100 @@ impl Editor {
         }
         self.want = self.col(self.cur);
         self.scroll_to_cursor();
+    }
+
+    /// `s` starts a flash jump where a motion could go: alone, after an
+    /// operator (`ds`, `ys` …), a count or a register, or in visual mode.
+    fn flash_can_start(&self) -> bool {
+        if !FLASH.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let mut toks = self.keys.clone();
+        toks.push("<jump>".into());
+        let visual = self.mode != VMode::Normal;
+        matches!(self.parse(&toks, visual), Parse::Cmd(Cmd { target: Target::Motion(Mot::Jump), .. }))
+    }
+
+    fn flash_key(&mut self, key: &str) -> Resp {
+        let Some(f) = self.flash.as_mut() else { return Resp::Handled };
+        match key {
+            "<Esc>" | "<C-c>" => self.flash = None,
+            "<BS>" => {
+                if f.pat.pop().is_none() {
+                    self.flash = None;
+                } else {
+                    self.flash_matches();
+                }
+            }
+            "<CR>" => {
+                if let Some(&(p, _)) = f.matches.first() {
+                    return self.flash_jump(p);
+                }
+                self.flash = None;
+            }
+            k => {
+                let Some(c) = Self::arg_char(k) else { return Resp::Handled };
+                if !f.pat.is_empty() {
+                    if let Some(&(p, _)) = f.matches.iter().find(|m| m.1 == Some(c)) {
+                        return self.flash_jump(p);
+                    }
+                }
+                f.pat.push(c);
+                self.flash_matches();
+                if self.flash.as_ref().is_some_and(|f| f.matches.is_empty()) {
+                    let pat: String = self.flash.take().map(|f| f.pat.into_iter().collect()).unwrap_or_default();
+                    self.msg = Some((format!("No match for “{pat}” on screen"), true));
+                }
+            }
+        }
+        Resp::Handled
+    }
+
+    /// Where the typed characters appear on screen, nearest first, with labels
+    /// (none that could continue the search, so typing more never jumps by mistake).
+    fn flash_matches(&mut self) {
+        let Some(f) = self.flash.as_ref() else { return };
+        let pat = f.pat.clone();
+        let smart = pat.iter().any(|c| c.is_uppercase());
+        let eq = |a: char, b: char| if smart { a == b } else { lower(a) == lower(b) };
+        let rows = self.layout();
+        let h = self.height.max(1);
+        let cur_row = Self::row_of(&rows, self.cur) as i64;
+        let mut found: Vec<(i64, i64, Pos)> = Vec::new();
+        let mut next_chars = std::collections::HashSet::new();
+        for (ri, row) in rows.iter().enumerate().skip(self.scroll).take(h) {
+            let line = &self.lines[row.y];
+            for x in row.start..row.end {
+                if x + pat.len() > line.len() || !pat.iter().zip(&line[x..]).all(|(&a, &b)| eq(a, b)) {
+                    continue;
+                }
+                let p = pos(row.y, x);
+                if p == self.cur {
+                    continue;
+                }
+                if let Some(&n) = line.get(x + pat.len()) {
+                    next_chars.insert(lower(n));
+                }
+                found.push(((ri as i64 - cur_row).abs(), (x as i64 - self.cur.x as i64).abs(), p));
+            }
+        }
+        found.sort();
+        let mut labels = FLASH_LABELS.chars().filter(|c| !next_chars.contains(c));
+        let matches = found.into_iter().map(|(.., p)| (p, labels.next())).collect();
+        if let Some(f) = self.flash.as_mut() {
+            f.matches = matches;
+        }
+    }
+
+    /// Jump (or let the operator typed before `s` act up to there).
+    fn flash_jump(&mut self, p: Pos) -> Resp {
+        let Some(f) = self.flash.take() else { return Resp::Handled };
+        self.jump_to = Some(p);
+        self.keys = f.prefix;
+        match self.mode {
+            VMode::Visual | VMode::VisualLine => self.visual_key("<jump>"),
+            _ => self.normal_key("<jump>"),
+        }
     }
 
     fn after_key(&mut self) {
@@ -1383,6 +1512,7 @@ impl Editor {
             "_" => Mot::Underscore,
             "+" | "<CR>" => Mot::NextLine,
             "-" => Mot::PrevLine,
+            "<jump>" => Mot::Jump,
             "H" => Mot::ScreenTop,
             "M" => Mot::ScreenMid,
             "L" => Mot::ScreenBot,
@@ -2576,6 +2706,38 @@ mod tests {
 
     fn body(e: &Editor) -> String {
         e.text().trim_end_matches('\n').to_string()
+    }
+
+    #[test]
+    fn flash_jump() {
+        let mut e = ed("hello world foo\nbar baz");
+        // "b" is at bar (nearest: label s) and baz (label d); "a" follows both, so no "a" label
+        keys(&mut e, "sb");
+        let f = e.flash.as_ref().unwrap();
+        assert_eq!(f.matches, vec![(pos(1, 0), Some('s')), (pos(1, 4), Some('d'))]);
+        keys(&mut e, "d");
+        assert_eq!((e.cur, e.flash.is_none()), (pos(1, 4), true));
+        // more letters narrow it
+        keys(&mut e, "gg0sbaz");
+        assert_eq!(e.flash.as_ref().unwrap().matches.len(), 1);
+        keys(&mut e, "<CR>");
+        assert_eq!(e.cur, pos(1, 4));
+        // with an operator: forward includes the target
+        let mut e = ed("hello world foo");
+        keys(&mut e, "dsfa");
+        assert_eq!(body(&e), "oo");
+        // backward excludes it; Esc cancels and keeps the text
+        let mut e = ed("hello world foo");
+        keys(&mut e, "$sw<Esc>");
+        assert_eq!((e.cur, e.flash.is_none()), (pos(0, 14), true));
+        keys(&mut e, "dswa");
+        assert_eq!(body(&e), "hello o");
+        // a search with no match on screen ends it
+        keys(&mut e, "sq");
+        assert!(e.flash.is_none());
+        // r s still replaces with an s
+        keys(&mut e, "0rs");
+        assert_eq!(body(&e), "sello o");
     }
 
     #[test]

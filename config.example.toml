@@ -92,6 +92,11 @@ hidden_mailboxes = ["Conversation History", "Journal", "Tasks", "Notes", "Outbox
 # pastes what you copied elsewhere since. "+y / "+p always use it.
 # yank_to_clipboard = true
 
+# In the compose editor, s jumps like flash.nvim: type a character or two of
+# where you want to go, then the label shown there. Works after an operator
+# too (ds…, ys…, cs…) and in visual mode. false = vim's s (substitute).
+# flash = true
+
 # Plain-text signatures by sending address. Mail.app adds the signature you
 # chose in Mail's settings when sending natively, so set these only for
 # addresses that have no Mail signature.
