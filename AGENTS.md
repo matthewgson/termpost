@@ -62,6 +62,42 @@ revise a draft you saved with `--save-to-mail`, save the new version with
 if it hadn't, `delete-draft` returns `"gone_from_drafts": false` and
 `--replace` a `replace_note`.
 
+### What became of a draft you saved to Mail
+
+The user often sends, edits or deletes a draft in Mail.app (or on their
+phone) after you saved it. Mail then drops that ID from its index, so
+`termpost read ID` alone can't tell "still waiting" from "sent an hour ago".
+termpost remembers every draft saved with `--save-to-mail` (the result has
+`"tracked": true`) and works out what became of it:
+
+```sh
+termpost draft-status 105241            # one or more IDs; none = all from the last 30 days
+termpost drafts                         # also lists ones saved in the last 7 days that are gone (--all: every one)
+```
+
+Each has a `status` and a `note` that says it in words:
+
+* `live`: still in Drafts as saved. If Mail saved it again under a new ID,
+  `current_id` is that ID: use it for `send --draft`.
+* `edited`: still in Drafts, but the user changed it (`current_id`, and
+  `changes`, below).
+* `sent`: `sent_id` and `sent_at`. `matched_by` is `message-id` (certain) or
+  `thread` (same subject and conversation, a recipient in common: almost
+  always right, but the user could have written a separate reply).
+* `replaced`: you saved a newer version with `--replace` (`replaced_by`).
+* `trashed` (in Trash, `trash_id`) or `deleted` (gone, and nothing sent
+  matches it).
+
+`changes` compares the draft now, or the message as sent, with what you
+saved: `to_added`, `to_removed`, `cc_added`, `cc_removed` and `body_changed`.
+A dropped Cc on a sent message shows up there. `read` on a tracked draft's
+old ID fails with the same explanation ("no message with ID 105241: draft
+105241 was sent as 105244 at 2026-12-20 08:15"). Only a draft that is
+`live` or `edited` is still pending; report the others as done, not
+"waiting for your OK". Drafts saved by older termpost versions, and drafts the
+user started in Mail, aren't tracked: for those, `draft-status` says
+`"tracked": false`, and you can search Sent by subject.
+
 When the user opens a Mail draft in the TUI, termpost works on a copy (a
 termpost draft with `"mail_draft": <id>`). In `drafts`, each termpost draft
 has a `status`:

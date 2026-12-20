@@ -416,6 +416,7 @@ termpost read 123456 --thread
 termpost draft --reply 123456 --body "Thanks, Thursday works."
 termpost drafts                       # termpost's and Mail.app's drafts
 termpost send --draft 123456          # send a draft saved in Mail.app
+termpost draft-status 123456          # a draft saved with --save-to-mail: live, edited, sent (as which id), deleted
 termpost delete-draft 123456          # move a Mail.app draft to Trash
 termpost send --to ada@example.com --subject "Report" --body-file body.txt --attach report.pdf
 termpost outbox                       # queued / failed

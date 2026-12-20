@@ -9,7 +9,7 @@ use crate::{
         actions::{self, Account},
         compose::{self, Template},
         db::{self, Mailbox, MsgRow, Role, Scope},
-        msg, outbox,
+        msg, outbox, tracked,
         reply::Ctx,
     },
     util,
@@ -25,7 +25,7 @@ use std::{
 };
 
 pub const COMMANDS: &[&str] = &[
-    "accounts", "mailboxes", "list", "search", "read", "save", "drafts", "draft", "delete-draft", "send", "outbox", "cancel", "mark", "calendars", "events", "event",
+    "accounts", "mailboxes", "list", "search", "read", "save", "drafts", "draft", "draft-status", "delete-draft", "send", "outbox", "cancel", "mark", "calendars", "events", "event",
     "themes", "agent-guide", "chats", "texts", "text", "react", "chat",
 ];
 
@@ -42,7 +42,10 @@ MAIL — READ
   termpost read ID [--thread]          one message (or its whole conversation) as text
   termpost save ID [--name FILE] [--to DIR]
         save the message's attachments (or just FILE) to DIR, default ~/Downloads
-  termpost drafts                      termpost's postponed drafts and Mail.app's Drafts folders
+  termpost drafts [--all]              termpost's postponed drafts and Mail.app's Drafts folders,
+        plus what became of Mail drafts saved with --save-to-mail lately (--all: every one)
+  termpost draft-status [MAIL_ID ...]  what became of drafts saved with --save-to-mail:
+        live | edited | sent (sent_id, sent_at) | replaced | trashed | deleted
 
 MAIL — WRITE
   termpost draft [compose options] [--save-to-mail | --open]
@@ -201,7 +204,8 @@ fn dispatch(cmd: &str, rest: &[String], cfg: &Config) -> Result<Value> {
         "draft" => compose_cmd(rest, cfg, false),
         "send" => compose_cmd(rest, cfg, true),
         "outbox" => Ok(outbox_json()),
-        "drafts" => drafts(),
+        "drafts" => drafts(rest),
+        "draft-status" => draft_status(rest),
         "cancel" => {
             let a = Args::parse(rest, &[])?;
             let id = a.pos.first().ok_or_else(|| anyhow!("usage: termpost cancel ID"))?;
@@ -271,7 +275,11 @@ impl MailDb {
     }
     fn row(&self, id: &str) -> Result<MsgRow> {
         let id: i64 = id.parse().map_err(|_| anyhow!("message ID must be a number"))?;
-        db::load_row(&self.conn, id).map_err(|_| anyhow!("no message with ID {id}"))
+        db::load_row(&self.conn, id).map_err(|_| match tracked::explain(&self.conn, &self.boxes, id) {
+            // a draft termpost saved that has since been sent, edited or deleted
+            Some(why) => anyhow!("no message with ID {id}: {why}"),
+            None => anyhow!("no message with ID {id}"),
+        })
     }
     fn row_json(&self, r: &MsgRow) -> Value {
         let mb = self.mbox(r.mailbox);
@@ -487,6 +495,7 @@ fn delete_draft(rest: &[String], cfg: &Config) -> Result<Value> {
         let m = MailDb::open()?.with_accounts()?;
         let (row, r) = mail_draft(&m, cfg, target)?;
         actions::delete(&[r])?;
+        tracked::mark_done(row.id, "deleted");
         let gone = draft_gone(row.id);
         return Ok(json!({
             "deleted": row.id,
@@ -712,14 +721,18 @@ fn finish_compose(a: &Args, cfg: &Config, send: bool, draft: compose::Draft, gen
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
+            // remember it, so `drafts` / `draft-status` can tell later
+            // whether it was sent, edited or deleted
+            let tracked_ok = id.is_some_and(|id| track_saved(id, &o, a.get("replace").and_then(|x| x.parse().ok())));
             let mut v = json!({
                 "saved_to_mail": true,
                 "id": id,
+                "tracked": tracked_ok,
                 "subject": o.subject,
                 "to": o.to.iter().map(|x| x.1.clone()).collect::<Vec<_>>(),
                 "cc": o.cc.iter().map(|x| x.1.clone()).collect::<Vec<_>>(),
                 "bcc": o.bcc.iter().map(|x| x.1.clone()).collect::<Vec<_>>(),
-                "note": if id.is_some() { "In Mail's Drafts folder. `termpost send --draft <id>` sends it." } else { "Saved in Mail; it hasn't shown up in the Drafts index yet, see `termpost drafts`." },
+                "note": if id.is_some() { "In Mail's Drafts folder. `termpost send --draft <id>` sends it; `termpost draft-status <id>` tells whether it was sent, edited or deleted since." } else { "Saved in Mail; it hasn't shown up in the Drafts index yet, see `termpost drafts`." },
             });
             match replaced {
                 Some(Ok((old, gone))) => {
@@ -798,7 +811,73 @@ fn finish_compose(a: &Args, cfg: &Config, send: bool, draft: compose::Draft, gen
     Ok(v)
 }
 
-fn drafts() -> Result<Value> {
+/// Record a draft just saved to Mail (see `tracked`). Waits briefly for Mail
+/// to write the file, so the text can be compared later.
+fn track_saved(id: i64, o: &actions::Outgoing, replaces: Option<i64>) -> bool {
+    let mut t = None;
+    for i in 0..10 {
+        let Ok(m) = MailDb::open() else { break };
+        let Ok(row) = db::load_row(&m.conn, id) else { break };
+        let x = tracked::describe(&m.conn, &m.boxes, &row, o.reference.as_ref().map(|r| r.id));
+        let done = x.body_hash.is_some();
+        t = Some(x);
+        if done {
+            break;
+        }
+        if i < 9 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let Some(mut t) = t else { return false };
+    let lc = |v: &[(String, String)]| v.iter().map(|x| x.1.to_lowercase()).collect::<Vec<_>>();
+    if t.to.is_empty() && t.cc.is_empty() {
+        (t.to, t.cc, t.bcc) = (lc(&o.to), lc(&o.cc), lc(&o.bcc));
+    }
+    if t.from.is_empty() {
+        t.from = o.from.clone();
+    }
+    t.replaces = replaces;
+    tracked::add(t);
+    true
+}
+
+/// `draft-status [ID…]`: what became of drafts saved with --save-to-mail
+/// (all of the last 30 days without IDs).
+fn draft_status(rest: &[String]) -> Result<Value> {
+    let a = Args::parse(rest, &[])?;
+    let m = MailDb::open()?;
+    if a.pos.is_empty() {
+        let since = chrono::Utc::now().timestamp() - 30 * 86400;
+        let list: Vec<Value> = tracked::load().iter().rev().filter(|t| t.created >= since).map(|t| tracked::status_json(&m.conn, &m.boxes, t)).collect();
+        return Ok(json!(list));
+    }
+    let mut out = vec![];
+    for p in &a.pos {
+        let id: i64 = p.parse().map_err(|_| anyhow!("draft-status wants Mail draft IDs"))?;
+        out.push(match tracked::find(id) {
+            Some(t) => tracked::status_json(&m.conn, &m.boxes, &t),
+            None => match db::load_row(&m.conn, id) {
+                Ok(r) => json!({
+                    "id": id,
+                    "status": if m.mbox(r.mailbox).map(|b| b.role) == Some(Role::Drafts) { "live" } else { "not_a_draft" },
+                    "subject": r.subject,
+                    "tracked": false,
+                    "note": "termpost didn't save this one, so it can only say where it is now",
+                }),
+                Err(_) => json!({
+                    "id": id,
+                    "status": "unknown",
+                    "tracked": false,
+                    "note": "no message with this ID, and termpost didn't save it (only drafts saved with --save-to-mail are tracked)",
+                }),
+            },
+        });
+    }
+    Ok(json!(out))
+}
+
+fn drafts(rest: &[String]) -> Result<Value> {
+    let a = Args::parse(rest, &[])?;
     let m = MailDb::open()?;
     let mail = compose::MailDrafts::load(&m.conn, &m.boxes);
     let mut out: Vec<Value> = compose::list_drafts()
@@ -824,6 +903,8 @@ fn drafts() -> Result<Value> {
             v
         })
         .collect();
+    let tracked = tracked::load();
+    let mut live_ids = HashSet::new();
     for r in db::load_messages(&m.conn, &Scope::AllDrafts, &m.boxes, "", 100)? {
         let mb = m.mbox(r.mailbox);
         // the draft's own headers: Mail's index files a draft's Cc under To
@@ -835,15 +916,51 @@ fn drafts() -> Result<Value> {
             }
         };
         let (to, cc): (Vec<String>, Vec<String>) = (to.into_iter().map(|x| x.1).collect(), cc.into_iter().map(|x| x.1).collect());
-        out.push(json!({
+        let mut v = json!({
             "source": "mail",
             "id": r.id,
+            "status": "live",
             "date": iso(r.date),
             "account": mb.map(|b| m.account_name(&b.account, &b.scheme)),
             "subject": r.subject,
             "to": to,
             "cc": cc,
-        }));
+        });
+        // saved by termpost (maybe under an older ID): say if it was edited in Mail
+        if let Some(t) = tracked.iter().find(|t| t.current.unwrap_or(t.id) == r.id) {
+            let s = tracked::status_json(&m.conn, &m.boxes, t);
+            v["status"] = s["status"].clone();
+            v["tracked"] = json!(true);
+            for k in ["changes", "saved", "replaces", "reply_to"] {
+                if !s[k].is_null() {
+                    v[k] = s[k].clone();
+                }
+            }
+            if t.id != r.id {
+                v["saved_as"] = json!(t.id);
+            }
+        }
+        live_ids.insert(r.id);
+        out.push(v);
+    }
+    // drafts termpost saved to Mail that are no longer there: sent, replaced, deleted…
+    let since = if a.flag("all") { 0 } else { chrono::Utc::now().timestamp() - 7 * 86400 };
+    for t in tracked.iter().rev().filter(|t| t.created >= since && t.id != 0) {
+        if live_ids.contains(&t.current.unwrap_or(t.id)) {
+            continue;
+        }
+        let mut s = tracked::status_json(&m.conn, &m.boxes, t);
+        if s["status"] == "live" || s["status"] == "edited" {
+            // under a newer ID that the Drafts listing above already has
+            if s["current_id"].as_i64().is_some_and(|c| live_ids.contains(&c)) {
+                continue;
+            }
+        } else {
+            s["note"] = json!(format!("{}. Not pending: don't report it as waiting to be sent.", s["note"].as_str().unwrap_or("")));
+        }
+        s["source"] = json!("mail");
+        s["tracked"] = json!(true);
+        out.push(s);
     }
     Ok(json!(out))
 }
